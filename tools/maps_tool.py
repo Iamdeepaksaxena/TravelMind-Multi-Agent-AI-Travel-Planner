@@ -1,153 +1,96 @@
+"""Place search (hotels, restaurants, museums...) using the Geoapify API."""
 import os
+
 import requests
 from dotenv import load_dotenv
 
-from common.logger import get_logger
 from common.custom_exceptions import CustomException
+from common.logger import get_logger
+from tools.flight_tool import is_indian_city
 
 logger = get_logger(__name__)
 
 load_dotenv()
 
 API_KEY = os.getenv("GEOAPIFY_API_KEY")
-
 GEOCODE_URL = "https://api.geoapify.com/v1/geocode/search"
 PLACES_URL = "https://api.geoapify.com/v2/places"
-
 DEFAULT_CITY = "Delhi"
+REQUEST_TIMEOUT = 20
+NEARBY_RADIUS_M = 20_000
 
-logger.info("Geoapify configuration loaded.")
 
-
-def get_place_id(city: str):
+def geocode(city: str) -> dict | None:
+    """Return Geoapify's best match (place_id, lon, lat) for a city/region name."""
     try:
-        logger.info(f"Fetching place ID for city: {city}")
-
-        params = {
-            "text": city,
-            "type": "city",
-            "limit": 1,
-            "apiKey": API_KEY
-        }
-
-        response = requests.get(GEOCODE_URL, params=params, timeout=20)
-        response.raise_for_status()
-        data = response.json()
-
-        features = data.get("features", [])
-
-        if not features:
-            logger.warning(f"No place ID found for city: {city}")
-            return None
-
-        logger.info(f"Successfully retrieved place ID for {city}")
-        return features[0]["properties"]["place_id"]
-
-    except requests.exceptions.RequestException as e:
-        logger.exception("Failed to fetch place ID from Geoapify.")
-        raise CustomException("Failed to fetch place ID.", e)
-
-    except Exception as e:
-        logger.exception("Unexpected error while fetching place ID.")
-        raise CustomException("Unexpected error while fetching place ID.", e)
-
-
-def search_places(category: str, city: str = DEFAULT_CITY, limit: int = 5):
-    try:
-        logger.info(
-            f"Searching places | Category: {category} | City: {city} | Limit: {limit}"
+        response = requests.get(
+            GEOCODE_URL,
+            # "delhi" alone matches a building in Aligarh; "delhi india" finds the city.
+            params={"text": f"{city} india" if is_indian_city(city) else city, "limit": 1, "apiKey": API_KEY},
+            timeout=REQUEST_TIMEOUT,
         )
-
-        if not API_KEY:
-            logger.error("Geoapify API key not found.")
-            raise CustomException(
-                "Geoapify API key not found. Please add GEOAPIFY_API_KEY to your .env file."
-            )
-
-        place_id = get_place_id(city)
-
-        if place_id is None:
-            logger.warning(f"Could not find city: {city}")
-            return []
-
-        params = {
-            "categories": category,
-            "filter": f"place:{place_id}",
-            "limit": limit,
-            "lang": "en",
-            "apiKey": API_KEY
-        }
-
-        response = requests.get(PLACES_URL, params=params, timeout=20)
         response.raise_for_status()
-        data = response.json()
+        features = response.json().get("features", [])
+    except requests.exceptions.RequestException as e:
+        logger.exception("Geoapify geocoding failed.")
+        raise CustomException("Failed to geocode location.", e)
 
-        places = data.get("features", [])
+    if not features:
+        logger.warning(f"No location found for: {city}")
+        return None
+    return features[0]["properties"]
 
-        if not places:
-            logger.warning(f"No places found in {city}")
-            return []
 
-        results = []
-
-        for i, place in enumerate(places, 1):
-            prop = place.get("properties", {})
-
-            name = (
-                prop.get("name")
-                or prop.get("address_line1")
-                or "Unknown"
-            )
-
-            address = prop.get("formatted", "Unknown")
-            categories = ", ".join(prop.get("categories", []))
-
-            results.append(
-                f"""
-{i}. {name}
-
-Address: {address}
-
-Categories: {categories}
-""".strip()
-            )
-
-        logger.info(f"Successfully found {len(results)} places in {city}")
-
-        return results
-
+def _fetch_places(category: str, area_filter: str, limit: int) -> list[dict]:
+    """Query Geoapify Places with an area filter (place:<id> or circle:...)."""
+    try:
+        response = requests.get(
+            PLACES_URL,
+            params={
+                "categories": category,
+                "filter": area_filter,
+                "limit": limit,
+                "lang": "en",
+                "apiKey": API_KEY,
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+        return response.json().get("features", [])
     except requests.exceptions.RequestException as e:
         logger.exception("Geoapify request failed.")
         raise CustomException("Geoapify request failed.", e)
 
-    except CustomException:
-        raise
 
-    except Exception as e:
-        logger.exception("Unexpected error while searching places.")
-        raise CustomException("Failed to search places.", e)
+def _format_place(index: int, place: dict) -> str:
+    """Render one Geoapify feature as the text block the UI parses."""
+    prop = place.get("properties", {})
+    name = prop.get("name") or prop.get("address_line1") or "Unknown"
+    address = prop.get("formatted", "Unknown")
+    categories = ", ".join(prop.get("categories", []))
+    return f"{index}. {name}\n\nAddress: {address}\n\nCategories: {categories}"
 
 
-# if __name__ == "__main__":
-#     try:
-#         print("=" * 70)
-#         print("Hotels in Delhi")
-#         print("=" * 70)
-#         print("\n\n".join(search_places("accommodation.hotel")))
+def search_places(category: str, city: str = DEFAULT_CITY, limit: int = 5) -> list[str]:
+    """Return up to `limit` formatted places of a Geoapify category in a city.
 
-#         print("\n")
+    Example categories: "accommodation.hotel", "catering.restaurant".
+    Searches inside the matched area first, then within 20 km of its centre
+    (states/regions like "Goa" have no usable boundary). Returns [] when
+    nothing is found; raises CustomException on a missing key or request failure.
+    """
+    if not API_KEY:
+        raise CustomException("Geoapify API key not found. Please add GEOAPIFY_API_KEY to your .env file.")
 
-#         print("=" * 70)
-#         print("Restaurants in Paris")
-#         print("=" * 70)
-#         print("\n\n".join(search_places("catering.restaurant", "Paris")))
+    logger.info(f"Searching places | category={category} | city={city} | limit={limit}")
+    location = geocode(city)
+    if location is None:
+        return []
 
-#         print("\n")
+    places = _fetch_places(category, f"place:{location['place_id']}", limit)
+    if not places:
+        places = _fetch_places(category, f"circle:{location['lon']},{location['lat']},{NEARBY_RADIUS_M}", limit)
 
-#         print("=" * 70)
-#         print("Museums in Dubai")
-#         print("=" * 70)
-#         print("\n\n".join(search_places("entertainment.museum", "Dubai")))
-
-#     except CustomException as e:
-#         logger.exception(f"CustomException occurred: {str(e)}")
+    if not places:
+        logger.warning(f"No places found in {city}")
+    return [_format_place(i, place) for i, place in enumerate(places, 1)]

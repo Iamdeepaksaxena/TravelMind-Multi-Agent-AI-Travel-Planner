@@ -216,3 +216,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Evaluation output
+eval_results.json
+eval_progress.json
+
+# Vercel
+.vercel

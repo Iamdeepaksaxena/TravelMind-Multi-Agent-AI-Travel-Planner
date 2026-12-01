@@ -1,46 +1,55 @@
+"""FastAPI backend: the travel-agent API, plus the static web UI when run locally.
+
+Locally `uvicorn backend.fastapi:app` serves both the API and the UI from ./public.
+On Vercel the UI is served by the CDN and this app runs as the /api serverless function.
+"""
+import json
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
-import json
-import traceback
-import uvicorn
 
-from fastapi import FastAPI, status
+import uvicorn
+from fastapi import FastAPI, Header, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from agent.agent import (
+    ANONYMOUS,
+    RequestRejected,
+    close_pool,
+    get_thread_detail,
+    list_threads,
+    prepare_trip_request,
     run_travel_agent,
     stream_travel_agent,
-    list_threads,
-    get_thread_detail,
-    close_pool,
 )
+from common.logger import get_logger
 
-BASE_DIR = Path(__file__).resolve().parent
+logger = get_logger(__name__)
+
+PUBLIC_DIR = Path(__file__).resolve().parent.parent / "public"
+CLIENT_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{8,64}")
 
 
-# =========================
-# Lifespan — release DB pool connections cleanly on shutdown instead of
-# leaking them (the previous version had no shutdown hook at all).
-# =========================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """Close the database pool when the server shuts down."""
     yield
     close_pool()
 
 
 app = FastAPI(
-    title="TripMind AI-Agent",
+    title="TravelMind AI",
     description="LangGraph Multi-Agent Travel Planner API",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
 
 class TravelRequest(BaseModel):
     message: str
-    thread_id: str | None = None
 
 
 class TravelResponse(BaseModel):
@@ -49,6 +58,9 @@ class TravelResponse(BaseModel):
     answer: str
     flight_results: str | None = None
     hotel_results: str | None = None
+    weather_results: str | None = None
+    currency_results: str | None = None
+    route: dict | None = None
     llm_calls: int = 0
 
 
@@ -57,142 +69,141 @@ class ErrorResponse(BaseModel):
     error: str
 
 
+def _error(status_code: int, message: str) -> JSONResponse:
+    """Uniform JSON error body: {"success": false, "error": message}."""
+    return JSONResponse(status_code=status_code, content={"success": False, "error": message})
+
+
+def _client_id(header_value: str | None) -> str:
+    """The browser's anonymous id (X-Client-Id header); anything malformed becomes 'anon'."""
+    if header_value and CLIENT_ID_PATTERN.fullmatch(header_value):
+        return header_value
+    return ANONYMOUS
+
+
+async def _validate(message: str) -> tuple[dict | None, JSONResponse | None]:
+    """Understand and sanity-check a request before spending any API calls on it.
+
+    Returns (trip, None) when it can be planned, or (None, error response) when
+    it must be refused (past date, not a trip, unknown place, ...).
+    """
+    try:
+        return await run_in_threadpool(prepare_trip_request, message), None
+    except RequestRejected as rejection:
+        return None, _error(status.HTTP_400_BAD_REQUEST, str(rejection))
+    except Exception:
+        logger.exception("Request validation failed unexpectedly.")
+        return None, _error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "The planner is temporarily unavailable. Please try again in a moment.",
+        )
+
+
 @app.post(
     "/api/travel",
     response_model=TravelResponse,
-    status_code=status.HTTP_200_OK,
     responses={
-        400: {"model": ErrorResponse, "description": "Empty/invalid message"},
+        400: {"model": ErrorResponse, "description": "Request can't be planned (empty, past date, unknown place...)"},
         500: {"model": ErrorResponse, "description": "Agent execution failed"},
     },
 )
-async def travel_planner(request_data: TravelRequest):
-    user_message = request_data.message.strip()
-
-    if not user_message:
-        return JSONResponse(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            content={
-                "success": False,
-                "error": "Message cannot be empty."
-            }
-        )
+async def travel_planner(request_data: TravelRequest, x_client_id: str | None = Header(default=None)):
+    """Run the full agent and return the finished plan as JSON."""
+    trip, rejection = await _validate(request_data.message)
+    if rejection:
+        return rejection
 
     try:
-    
         result = await run_in_threadpool(
             run_travel_agent,
-            user_input=user_message,
-            thread_id=request_data.thread_id,
+            user_input=request_data.message.strip(),
+            client_id=_client_id(x_client_id),
+            trip=trip,
         )
-    except Exception as e:
-        traceback.print_exc()
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={
-                "success": False,
-                "error": str(e)
-            }
-        )
+    except Exception:
+        logger.exception("Agent execution failed.")
+        return _error(status.HTTP_500_INTERNAL_SERVER_ERROR, "Something went wrong while planning your trip. Please try again.")
 
-    return JSONResponse(
-        status_code=status.HTTP_200_OK,
-        content={
-            "success": True,
-            "thread_id": result.get("thread_id"),
-            "answer": result.get("answer"),
-            "flight_results": result.get("flight_results"),
-            "hotel_results": result.get("hotel_results"),
-            "llm_calls": result.get("llm_calls", 0),
-        }
-    )
+    return {
+        "success": True,
+        "thread_id": result["thread_id"],
+        "answer": result["answer"],
+        "flight_results": result.get("flight_results"),
+        "hotel_results": result.get("hotel_results"),
+        "weather_results": result.get("weather_results"),
+        "currency_results": result.get("currency_results"),
+        "route": result.get("route"),
+        "llm_calls": result.get("llm_calls", 0),
+    }
 
 
-@app.post("/api/travel/stream", status_code=status.HTTP_200_OK)
-async def travel_planner_stream(request_data: TravelRequest):
-    user_message = request_data.message.strip()
+@app.post("/api/travel/stream")
+async def travel_planner_stream(request_data: TravelRequest, x_client_id: str | None = Header(default=None)):
+    """Run the agent and stream progress/token events as newline-delimited JSON."""
+    trip, rejection = await _validate(request_data.message)
+    if rejection:
+        return rejection
 
-    if not user_message:
-        return JSONResponse(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            content={
-                "success": False,
-                "error": "Message cannot be empty."
-            }
-        )
+    client_id = _client_id(x_client_id)
 
     def event_generator():
         try:
             for event in stream_travel_agent(
-                user_input=user_message,
-                thread_id=request_data.thread_id
+                user_input=request_data.message.strip(),
+                client_id=client_id,
+                trip=trip,
             ):
                 yield json.dumps(event) + "\n"
-        except Exception as e:
-            traceback.print_exc()
-            yield json.dumps({"type": "error", "error": str(e)}) + "\n"
+        except Exception:
+            logger.exception("Streaming agent execution failed.")
+            yield json.dumps({
+                "type": "error",
+                "error": "Something went wrong while planning your trip. Please try again.",
+            }) + "\n"
 
-    # Note: event_generator is a sync generator; Starlette already iterates
-    # sync generators passed to StreamingResponse in a threadpool, so this
-    # one was not actually blocking the event loop like the endpoint above.
     return StreamingResponse(
         event_generator(),
-        media_type="application/x-ndjson"
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
     )
 
 
-@app.get("/api/threads", status_code=status.HTTP_200_OK)
-async def get_threads():
+@app.get("/api/threads")
+async def get_threads(x_client_id: str | None = Header(default=None)):
+    """List this browser's recent chats for the sidebar."""
     try:
-        sessions = await run_in_threadpool(list_threads)
-    except Exception as e:
-        traceback.print_exc()
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": str(e)}
-        )
-
-    return JSONResponse(
-        status_code=status.HTTP_200_OK,
-        content={"success": True, "sessions": sessions}
-    )
+        sessions = await run_in_threadpool(list_threads, _client_id(x_client_id))
+    except Exception:
+        logger.exception("Listing threads failed.")
+        return _error(status.HTTP_500_INTERNAL_SERVER_ERROR, "Could not load chat history.")
+    return {"success": True, "sessions": sessions}
 
 
-@app.get("/api/threads/{thread_id}", status_code=status.HTTP_200_OK)
-async def get_thread(thread_id: str):
+@app.get("/api/threads/{thread_id}")
+async def get_thread(thread_id: str, x_client_id: str | None = Header(default=None)):
+    """Return one of this browser's saved chats with its flight/hotel/weather results."""
     try:
-        detail = await run_in_threadpool(get_thread_detail, thread_id)
-    except Exception as e:
-        traceback.print_exc()
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": str(e)}
-        )
+        detail = await run_in_threadpool(get_thread_detail, thread_id, _client_id(x_client_id))
+    except Exception:
+        logger.exception("Loading thread failed.")
+        return _error(status.HTTP_500_INTERNAL_SERVER_ERROR, "Could not load this chat.")
 
     if detail is None:
-        return JSONResponse(
-            status_code=status.HTTP_404_NOT_FOUND,
-            content={"success": False, "error": "Thread not found"}
-        )
-
-    return JSONResponse(
-        status_code=status.HTTP_200_OK,
-        content={"success": True, "thread_id": thread_id, **detail}
-    )
+        return _error(status.HTTP_404_NOT_FOUND, "Chat not found")
+    return {"success": True, "thread_id": thread_id, **detail}
 
 
-@app.get("/health", status_code=status.HTTP_200_OK)
+@app.get("/health")
+@app.get("/api/health")
 async def health_check():
-    return {
-        "status": "ok",
-        "message": "TripMind AI-Agent API is running"
-    }
+    """Liveness probe."""
+    return {"status": "ok", "message": "TravelMind AI API is running"}
+
+
+# Serve the web UI when running locally (on Vercel the CDN serves ./public instead).
+if PUBLIC_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=PUBLIC_DIR, html=True), name="ui")
 
 
 if __name__ == "__main__":
-    uvicorn.run(
-        "backend.fastapi:app",
-        host="127.0.0.1",
-        port=8000,
-        reload=True
-    )
+    uvicorn.run("backend.fastapi:app", host="127.0.0.1", port=8000, reload=True)

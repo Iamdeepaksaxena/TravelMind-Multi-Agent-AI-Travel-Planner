@@ -1,180 +1,243 @@
+"""LangGraph multi-agent travel planner.
+
+Pipeline: flights, hotels, weather and currency agents run in parallel, then
+a planner agent writes the final trip plan.
+Conversation state is checkpointed in PostgreSQL, and a small `thread_meta`
+table powers the chat-history sidebar.
+"""
+import operator
 import os
+import uuid
+from typing import Annotated, TypedDict
+
 import certifi
-from langchain_openai import ChatOpenAI
-from tools.weather_tool import get_weather
-from tools.maps_tool import search_places
-from tools.currency_tool import convert_currency
 from dotenv import load_dotenv
+from langchain_core.callbacks import UsageMetadataCallbackHandler
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
+from groq import RateLimitError
+from langchain_groq import ChatGroq
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.graph import END, START, StateGraph
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+from tools.currency_tool import convert_currency, currency_for_destination
+from agent.validation import RequestRejected, day_labels, month_label, understand_request  # noqa: F401 (RequestRejected re-exported)
+from tools.flight_tool import DEFAULT_ORIGIN_IATA, NO_FLIGHTS_PREFIX, future_flight_note, search_flights
+from tools.maps_tool import search_places
+from tools.weather_tool import get_weather_for_trip
 
 load_dotenv()
 
 os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
-from typing import TypedDict, Annotated
-import operator
-import uuid
+# =========================
+# Configuration
+# =========================
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+if not GROQ_API_KEY:
+    raise ValueError("GROQ_API_KEY is missing. Please add it to your .env file.")
 
-from psycopg_pool import ConnectionPool
-from psycopg.rows import dict_row
+# Groq's free tier has per-minute AND per-day token limits for each model. Each
+# model has its own quota, so when the main model is exhausted we fall back to
+# the second one instead of failing the request.
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b")
+# "low" stops gpt-oss from burning ~3000 hidden thinking tokens per call, which
+# otherwise trips Groq's 8000 tokens/minute limit. Ignored by non-reasoning models.
+GROQ_REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "low")
+MAX_HISTORY = 10  # chats kept per browser
+ANONYMOUS = "anon"  # owner of chats made without a client id
 
-from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.postgres import PostgresSaver
-from langchain_core.messages import (
-    AnyMessage,
-    HumanMessage,
-    AIMessage,
-    SystemMessage,
-)
-from tools.tavily_tool import tavily_search
-from tools.flight_tool import search_flights
+# Joins separate flights/hotels inside one string. It can never occur in real
+# flight/hotel text, so the frontend can split on it reliably.
+LIST_ENTRY_SEPARATOR = "\n\n@@@ENTRY@@@\n\n"
+
+NO_FLIGHTS_TEXT = f"{NO_FLIGHTS_PREFIX} for this route."
+NO_HOTELS_PREFIX = "No hotels found"
 
 
-def get_database_url():
+# Counts tokens per model for every LLM call (used by evaluate.py to respect Groq's daily limit).
+usage_tracker = UsageMetadataCallbackHandler()
+
+
+def _chat_model(model: str, **options) -> ChatGroq:
+    """A Groq chat model with a short retry budget (waiting out a daily limit is pointless)."""
+    if GROQ_REASONING_EFFORT:
+        options["reasoning_effort"] = GROQ_REASONING_EFFORT
+    return ChatGroq(model=model, api_key=GROQ_API_KEY, max_retries=2, callbacks=[usage_tracker], **options)
+
+
+def _with_fallback(**options):
+    """Main model, falling back to the second model when Groq rate-limits it."""
+    primary = _chat_model(GROQ_MODEL, **options)
+    if GROQ_FALLBACK_MODEL == GROQ_MODEL:
+        return primary
+    return primary.with_fallbacks(
+        [_chat_model(GROQ_FALLBACK_MODEL, **options)],
+        exceptions_to_handle=(RateLimitError,),
+    )
+
+
+llm = _with_fallback(streaming=True)                  # writes the final plan
+parser_llm = _with_fallback(temperature=0)            # understands the request (tiny output)
+
+
+def get_database_url() -> str:
+    """Return DATABASE_URL from the environment, forcing SSL if not specified."""
     database_url = os.getenv("DATABASE_URL")
-
     if not database_url:
-        raise ValueError(
-            "DATABASE_URL is missing. Please add your Render PostgreSQL External Database URL to .env"
-        )
+        raise ValueError("DATABASE_URL is missing. Please add your PostgreSQL URL to .env")
 
     if "sslmode=" not in database_url:
         separator = "&" if "?" in database_url else "?"
         database_url = f"{database_url}{separator}sslmode=require"
-
     return database_url
 
 
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-if not OPENAI_API_KEY:
-    raise ValueError("OPENAI_API_KEY is missing. Please add it to your .env file.")
-
-
 # =========================
-# LLM
-# =========================
-
-llm = ChatOpenAI(
-    model="gpt-4o-mini",
-    api_key=OPENAI_API_KEY,
-    streaming=True
-)
-
-
-# =========================
-# State
+# State and helpers
 # =========================
 class TravelState(TypedDict):
+    """Data passed between the graph nodes."""
+
     messages: Annotated[list[AnyMessage], operator.add]
     user_query: str
+    origin: str | None
     destination: str
+    start_date: str | None
+    end_date: str | None
+    travel_month: str | None  # "YYYY-MM" when the user gave only a month
+    trip_days: int | None
+    route: dict | None  # {"origin": {name, lat, lon} | None, "destination": {...}} for the 3D globe
     flight_results: str
     hotel_results: str
     weather_results: str
     currency_results: str
-    itinerary: str
-    llm_calls: int
+    llm_calls: Annotated[int, operator.add]  # parallel nodes each add 1
 
 
-# =========================
-# Shared helper
-# =========================
-# Marker used to join separate flights/hotels in flight_results and
-# hotel_results. It must be something that can never appear inside real
-# flight/hotel text, so downstream consumers can split on it unambiguously
-# instead of guessing based on blank lines (see flight_agent/hotel_agent).
-LIST_ENTRY_SEPARATOR = "\n\n@@@ENTRY@@@\n\n"
+def prepare_trip_request(user_input: str) -> dict:
+    """Validate a request and extract its trip details.
 
-
-def _for_llm(text: str) -> str:
-    """Swap the entry marker back to a plain blank line before handing
-    flight/hotel text to the LLM — the marker is only meaningful to the
-    frontend's parser, not something the model needs to see."""
-    return (text or "").replace(LIST_ENTRY_SEPARATOR, "\n\n")
-
-
-def extract_destination(query: str) -> str:
+    Raises RequestRejected (with a user-facing reason) for past dates,
+    non-travel messages, unknown places and similar unplannable requests.
     """
-    Pulls the destination out of a query like "flights from Delhi to Tokyo".
-    Falls back to the full query if there's no explicit "... to <place>".
-    """
-    if " to " in query.lower():
-        return query.lower().split(" to ")[-1].strip()
-    return query.strip()
+    return understand_request(parser_llm, user_input)
 
 
-# =========================
-# Flight Agent
-# =========================
+def _is_missing(text: str, placeholder: str) -> bool:
+    """True when a tool result is just its 'nothing found' placeholder."""
+    return (text or "").lower().startswith(placeholder.lower())
 
-def flight_agent(state: TravelState):
-    query = state["user_query"]
 
-    flight_data = search_flights(query)
+def _compact_flight(entry: str) -> str:
+    """One-line summary of a flight block, so the LLM prompt stays small."""
+    if entry.startswith(NO_FLIGHTS_PREFIX):
+        return entry  # a note, not a flight
+    fields: dict[tuple[str, str], str] = {}
+    section = "top"
+    for line in entry.splitlines():
+        line = line.strip()
+        if line in ("Departure:", "Arrival:"):
+            section = line[:-1].lower()
+            continue
+        key, sep, value = line.lstrip("- ").partition(": ")
+        if sep:
+            fields[(section, key)] = value
+    return (
+        f"{fields.get(('top', 'Flight'), '?')} {fields.get(('top', 'Airline'), '')}: "
+        f"{fields.get(('departure', 'IATA'), '?')} {fields.get(('departure', 'Scheduled'), '?')} -> "
+        f"{fields.get(('arrival', 'IATA'), '?')} {fields.get(('arrival', 'Scheduled'), '?')} "
+        f"({fields.get(('top', 'Status'), '?')})"
+    )
 
-    if flight_data:
-    
-        flight_results = LIST_ENTRY_SEPARATOR.join(flight_data)
-    else:
-        flight_results = "No live flight data available for this route."
 
+def _compact_hotel(entry: str) -> str:
+    """Hotel name and address only (drops the category tags)."""
+    lines = [ln.strip() for ln in entry.splitlines() if ln.strip() and not ln.startswith("Categories:")]
+    return " | ".join(lines)
+
+
+def _for_llm(text: str, compact) -> str:
+    """Shrink a flights/hotels result into short lines for the LLM prompt."""
+    return "\n".join(compact(e) for e in (text or "").split(LIST_ENTRY_SEPARATOR) if e.strip())
+
+
+def _initial_state(user_input: str, trip: dict) -> dict:
+    """Build the starting graph state from the user request and validated trip details."""
     return {
-        "flight_results": flight_results,
-        "messages": [
-            AIMessage(content="Flight results fetched.")
-        ],
-        "llm_calls": state.get("llm_calls", 0) + 1
+        "messages": [HumanMessage(content=user_input)],
+        "user_query": user_input,
+        "origin": trip["origin"],
+        "destination": trip["destination"],
+        "start_date": trip["start_date"],
+        "end_date": trip["end_date"],
+        "travel_month": trip["travel_month"],
+        "trip_days": trip["trip_days"],
+        "route": trip["route"],
+        "flight_results": "",
+        "hotel_results": "",
+        "weather_results": "",
+        "currency_results": "",
+        "llm_calls": 1,  # the request-understanding call
     }
 
 
+def _new_thread_id() -> str:
+    return f"user_{uuid.uuid4().hex}"
+
+
 # =========================
-# Hotel Agent
+# Graph nodes
 # =========================
+def flight_agent(state: TravelState):
+    """Search live flights from the trip's origin (default: home airport) to its destination."""
+    origin = state["origin"] or DEFAULT_ORIGIN_IATA
+    destination = state["destination"]
+
+    # Live flights are shown only when they match the requested date (today/tomorrow);
+    # otherwise today's flights would be misleading, so show a note + real search links.
+    note = future_flight_note(origin, destination, state["start_date"], travel_month=state["travel_month"])
+    flights = [] if note else search_flights(f"flights from {origin} to {destination}")
+    return {
+        "flight_results": note or (LIST_ENTRY_SEPARATOR.join(flights) if flights else NO_FLIGHTS_TEXT),
+        "messages": [AIMessage(content="Flight results fetched.")],
+        "llm_calls": 1,
+    }
+
 
 def hotel_agent(state: TravelState):
-    destination = extract_destination(state["user_query"])
-
-    hotel_data = search_places("accommodation.hotel", destination)
-
-    if hotel_data:
-        hotel_results = LIST_ENTRY_SEPARATOR.join(hotel_data)
-    else:
-        hotel_results = f"No hotels found for {destination}."
-
+    """Find hotels at the destination."""
+    destination = state["destination"]
+    hotels = search_places("accommodation.hotel", destination)
     return {
-        "destination": destination,
-        "hotel_results": hotel_results,
-        "messages": [
-            AIMessage(content="Hotel information fetched.")
-        ],
-        "llm_calls": state.get("llm_calls", 0) + 1
+        "hotel_results": (
+            LIST_ENTRY_SEPARATOR.join(hotels)
+            if hotels
+            else f"{NO_HOTELS_PREFIX} for {destination}."
+        ),
+        "messages": [AIMessage(content="Hotel information fetched.")],
+        "llm_calls": 1,
     }
 
-
-# =========================
-# Weather Agent
-# =========================
 
 def weather_agent(state: TravelState):
-    destination = state.get("destination") or extract_destination(state["user_query"])
-
-    weather = get_weather(destination)
-
+    """Current weather for imminent trips, typical (historical) weather for the trip's month otherwise."""
     return {
-        "weather_results": weather,
-        "messages": [
-            AIMessage(content="Weather fetched.")
-        ],
-        "llm_calls": state.get("llm_calls", 0) + 1
+        "weather_results": get_weather_for_trip(
+            state["destination"], state["start_date"], state["travel_month"]
+        ),
+        "messages": [AIMessage(content="Weather fetched.")],
+        "llm_calls": 1,
     }
 
 
-# =========================
-# Currency Agent
-# =========================
 def currency_agent(state: TravelState):
+    """Convert 1 INR into the destination's currency (never fails the run)."""
     try:
-        result = convert_currency(1, "INR", "USD")
+        result = convert_currency(1, "INR", currency_for_destination(state["destination"]))
         currency_results = (
             f"{result['amount']} {result['from_currency']} = "
             f"{result['converted_amount']} {result['to_currency']} "
@@ -183,106 +246,87 @@ def currency_agent(state: TravelState):
     except Exception:
         currency_results = (
             "Live currency conversion is temporarily unavailable. "
-            "Please check current INR-USD exchange rates separately before booking."
+            "Please check current exchange rates separately before booking."
         )
-
     return {
         "currency_results": currency_results,
-        "messages": [
-            AIMessage(content="Currency fetched.")
-        ],
-        "llm_calls": state.get("llm_calls", 0) + 1
+        "messages": [AIMessage(content="Currency fetched.")],
+        "llm_calls": 1,
     }
 
 
-# =========================
-# Itinerary Agent
-# =========================
+def _data_rules(state: TravelState) -> str:
+    """Prompt rules telling the LLM whether flight/hotel data really exists."""
+    flight_rule = (
+        "- Flight data for this trip is NOT available (see the flight note above). Say so plainly in the "
+        "flight section, include any booking links from that note, and never invent flights, times or fares."
+        if _is_missing(state["flight_results"], NO_FLIGHTS_PREFIX)
+        else "- Real flight data is provided above; use it."
+    )
+    hotel_rule = (
+        "- Hotel data was NOT found. Say so plainly in the hotel section and suggest "
+        "a booking site (Booking.com, Google Hotels) instead of inventing hotels."
+        if _is_missing(state["hotel_results"], NO_HOTELS_PREFIX)
+        else "- Real hotel data is provided above; use it."
+    )
+    return (
+        "- Only mention flight numbers, airlines, prices or hotel names that appear "
+        "literally in the data above.\n"
+        f"{flight_rule}\n{hotel_rule}"
+    )
 
 
-_NO_FLIGHT_MARKERS = ("no live flight data",)
-_NO_HOTEL_MARKERS = ("no hotels found",)
+def _trip_details(state: TravelState) -> str:
+    """Route and date facts for the planner prompt, including how to label itinerary days."""
+    origin = state["origin"] or f"not specified (assume {DEFAULT_ORIGIN_IATA})"
+    lines = [f"- Route: {origin} to {state['destination']}."]
+    if state["trip_days"]:
+        lines.append(f"- Trip length: {state['trip_days']} days.")
 
+    if state["start_date"]:
+        lines.append(f"- Departure: {state['start_date']}; return: {state['end_date'] or 'not specified'}.")
+        labels = day_labels(state["start_date"], state["trip_days"])
+        if labels:
+            lines.append("- Label the itinerary days exactly like this: " + "; ".join(labels) + ".")
+        lines.append("- Plan around these real dates (weekday, season, local conditions).")
+    elif state["travel_month"]:
+        lines.append(
+            f"- Travel month: {month_label(state['travel_month'])}. The traveller has NOT chosen an exact day, "
+            "so do NOT assume or invent a departure date. Label itinerary days 'Day 1', 'Day 2'... and plan "
+            "for the season. Tell them to pick exact dates (cheapest days) using the flight search links."
+        )
+    else:
+        lines.append(
+            "- No travel date or month was given. Do NOT invent one. Label itinerary days 'Day 1', 'Day 2'... "
+            "and ask the traveller to choose dates."
+        )
+    return "\n".join(lines)
 
-def _is_missing(text: str, markers: tuple[str, ...]) -> bool:
-    lowered = (text or "").lower()
-    return any(marker in lowered for marker in markers)
-
-
-def itinerary_agent(state: TravelState):
-    flights_missing = _is_missing(state["flight_results"], _NO_FLIGHT_MARKERS)
-    hotels_missing = _is_missing(state["hotel_results"], _NO_HOTEL_MARKERS)
-
-    prompt = f"""
-Create a complete travel itinerary.
-
-User Query:
-{state['user_query']}
-
-Flight Results:
-{_for_llm(state['flight_results'])}
-
-Hotel Results:
-{_for_llm(state['hotel_results'])}
-
-Weather:
-{state['weather_results']}
-
-Currency:
-{state['currency_results']}
-
-Important rules:
-- Only reference specific flight numbers, airlines, prices, or hotel names if
-  they are literally present in the Flight Results / Hotel Results above.
-- {"Flight data was NOT found for this route. Say so plainly and suggest checking a booking site (e.g. Google Flights, Skyscanner) instead of inventing flight details." if flights_missing else "Real flight data is available above — use it."}
-- {"Hotel data was NOT found for this destination. Say so plainly and suggest checking a booking site (e.g. Booking.com, Google Hotels) instead of inventing hotel names." if hotels_missing else "Real hotel data is available above — use it."}
-- Make the itinerary practical, budget-aware, and easy to follow.
-"""
-
-    response = llm.invoke([
-        SystemMessage(content="You are an expert travel planner who never fabricates prices, flight numbers, or hotel names that aren't in the provided data."),
-        HumanMessage(content=prompt)
-    ])
-
-    return {
-        "itinerary": response.content,
-        "messages": [response],
-        "llm_calls": state.get("llm_calls", 0) + 1
-    }
-
-
-# =========================
-# Final Response Agent
-# =========================
 
 def final_agent(state: TravelState):
-    flights_missing = _is_missing(state["flight_results"], _NO_FLIGHT_MARKERS)
-    hotels_missing = _is_missing(state["hotel_results"], _NO_HOTEL_MARKERS)
-
-    final_prompt = f"""
-Generate the final travel response for the user.
+    """Write the complete trip plan from all collected data (streamed token by token)."""
+    prompt = f"""
+Create a complete travel plan for this request.
 
 User Request:
 {state['user_query']}
 
+Trip details:
+{_trip_details(state)}
+
 Flights:
-{_for_llm(state['flight_results'])}
+{_for_llm(state['flight_results'], _compact_flight)}
 
 Hotels:
-{_for_llm(state['hotel_results'])}
+{_for_llm(state['hotel_results'], _compact_hotel)}
 
 Weather:
 {state['weather_results']}
 
-make sure currency should be in indian format i.e INR
-Currency:
+Currency (show amounts in Indian rupees, INR):
 {state['currency_results']}
 
-Itinerary:
-{state['itinerary']}
-
-Format the final answer beautifully using these sections:
-
+Use exactly these sections:
 1. Trip Summary
 2. Flight Information
 3. Hotel Suggestions
@@ -290,107 +334,97 @@ Format the final answer beautifully using these sections:
 5. Estimated Budget
 6. Final Recommendations
 
-Important:
-- Be clear and practical.
-- Mention that live flight API may not provide ticket prices if pricing is unavailable.
-- Do NOT invent specific flight numbers, airline names, prices, or hotel names
-  that are not present in the Flights / Hotels sections above.
-- {"No live flight data was found — the Flight Information section must say this explicitly and point the user to a booking site, not present made-up options." if flights_missing else ""}
-- {"No live hotel data was found — the Hotel Suggestions section must say this explicitly and point the user to a booking site, not present made-up options." if hotels_missing else ""}
-- Keep the response useful for real travel planning.
+Rules:
+- Keep the whole answer under about 650 words: compact tables and short bullets, no filler.
+- Be clear, practical and budget-aware. If the stated budget is clearly too low for this trip, say so plainly and suggest what to cut.
+- Flight prices are never provided. Tell the user to verify dates, fares and availability on the airline or a booking site. Never say anything is booked or guaranteed.
+- Weather: copy every temperature and rain figure EXACTLY from the Weather section above and never use numbers from memory. Say whether it is current weather or typical historical weather for the month, and never present it as a forecast. Use it to advise what to pack and which activities suit the season.
+- Add a short "check before you go" note: visa/entry rules, travel advisories and health requirements must be verified on official sources. Do not state specific visa rules or fees.
+- Any cost estimate must be labelled as a rough estimate, not a quote.
+- Hotels: use ONLY the name and address given. Do NOT add prices, price ranges, star ratings, amenities (Wi-Fi, breakfast...) or reviews, because none were provided. Tell the user to check current rates and details on the booking site.
+{_data_rules(state)}
 """
-
     response = llm.invoke([
-        SystemMessage(content="You are a professional AI travel booking assistant who never fabricates data that wasn't actually returned by the booking tools."),
-        HumanMessage(content=final_prompt)
+        SystemMessage(content=(
+            "You are an expert travel planner and booking assistant who never "
+            "fabricates prices, flight numbers or hotel names that aren't in the provided data."
+        )),
+        HumanMessage(content=prompt),
     ])
-
-    return {
-        "messages": [response],
-        "llm_calls": state.get("llm_calls", 0) + 1
-    }
+    return {"messages": [response], "llm_calls": 1}
 
 
 # =========================
-# Build Graph
+# Graph + PostgreSQL persistence
 # =========================
+# The four data agents are independent, so they run in parallel; the
+# planner starts once all of them have finished.
+_DATA_AGENTS = [
+    ("flight_agent", flight_agent),
+    ("hotel_agent", hotel_agent),
+    ("weather_agent", weather_agent),
+    ("currency_agent", currency_agent),
+]
 
 graph = StateGraph(TravelState)
-
-graph.add_node("flight_agent", flight_agent)
-graph.add_node("hotel_agent", hotel_agent)
-graph.add_node("itinerary_agent", itinerary_agent)
+for _name, _node in _DATA_AGENTS:
+    graph.add_node(_name, _node)
+    graph.add_edge(START, _name)
 graph.add_node("final_agent", final_agent)
-graph.add_node("weather_agent", weather_agent)
-graph.add_node("currency_agent", currency_agent)
-
-graph.add_edge(START, "flight_agent")
-graph.add_edge("flight_agent", "hotel_agent")
-graph.add_edge("hotel_agent", "weather_agent")
-graph.add_edge("weather_agent", "currency_agent")
-graph.add_edge("currency_agent", "itinerary_agent")
-graph.add_edge("itinerary_agent", "final_agent")
+graph.add_edge([name for name, _ in _DATA_AGENTS], "final_agent")
 graph.add_edge("final_agent", END)
 
-
-# =========================
-# PostgreSQL connection pool
-# =========================
-DATABASE_URL = get_database_url()
-
 pool = ConnectionPool(
-    conninfo=DATABASE_URL,
-    max_size=20,
+    conninfo=get_database_url(),
+    min_size=1,
+    max_size=10,
+    max_idle=60,                              # recycle idle connections quickly
+    max_lifetime=600,
+    check=ConnectionPool.check_connection,    # drop dead connections before use
     kwargs={
         "autocommit": True,
         "row_factory": dict_row,
+        "prepare_threshold": None,
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 3,
     },
 )
 
-# PostgresSaver accepts a pool directly — this is the documented pattern
-# for using it safely across concurrent requests.
 checkpointer = PostgresSaver(pool)
 checkpointer.setup()
-
 travel_graph = graph.compile(checkpointer=checkpointer)
 
 
 def close_pool():
-    """Call this on application shutdown to release DB connections cleanly."""
+    """Release database connections; call on application shutdown."""
     pool.close()
 
 
-# =========================
-# Lightweight thread metadata table
-#
-# Stores just enough to render the sidebar instantly: title (set once,
-# from that thread's single query) and updated_at (for ordering).
-# Pruned down to the 10 most recent rows on every write so the
-# sidebar query stays a fixed, tiny cost forever.
-# =========================
-with pool.connection() as _conn:
-    with _conn.cursor() as _cur:
-        _cur.execute("""
+def _init_thread_meta():
+    """Create the table behind the chat-history sidebar (owner, title, recency)."""
+    with pool.connection() as conn:
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS thread_meta (
                 thread_id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             )
         """)
-        _cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_thread_meta_updated_at
-            ON thread_meta (updated_at DESC)
+        # Each browser has its own client_id, so people never see each other's chats.
+        conn.execute("ALTER TABLE thread_meta ADD COLUMN IF NOT EXISTS client_id TEXT NOT NULL DEFAULT 'anon'")
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_thread_meta_client_updated
+            ON thread_meta (client_id, updated_at DESC)
         """)
 
-MAX_HISTORY = 10
+
+_init_thread_meta()
 
 
 def _make_title(text: str | None, max_len: int = 45) -> str:
-    """
-    Turns a user query into a short sidebar-friendly title: collapses
-    newlines/extra whitespace, then truncates at a word boundary near
-    max_len instead of chopping mid-word or showing the full prompt.
-    """
+    """Shorten a user query into a one-line sidebar title."""
     if not text:
         return "Untitled chat"
 
@@ -402,199 +436,134 @@ def _make_title(text: str | None, max_len: int = 45) -> str:
     return (truncated or cleaned[:max_len]) + "…"
 
 
-def _record_thread_meta(thread_id: str, user_input: str):
-    """
-    Inserts one thread_meta row per thread, then prunes the table down
-    to the MAX_HISTORY most recently updated rows so history never
-    grows unbounded and the sidebar query stays fast forever.
-
-    """
-    title = _make_title(user_input)
+def _record_thread_meta(thread_id: str, user_input: str, client_id: str = ANONYMOUS):
+    """Save this chat for its owner, then delete that owner's chats beyond MAX_HISTORY."""
     with pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO thread_meta (thread_id, title, updated_at)
-                VALUES (%s, %s, now())
-                ON CONFLICT (thread_id) DO UPDATE
-                    SET updated_at = EXCLUDED.updated_at
-                """,
-                (thread_id, title)
+        conn.execute(
+            """
+            INSERT INTO thread_meta (thread_id, title, updated_at, client_id)
+            VALUES (%s, %s, now(), %s)
+            """,
+            (thread_id, _make_title(user_input), client_id),
+        )
+        stale = conn.execute(
+            """
+            DELETE FROM thread_meta
+            WHERE client_id = %s AND thread_id NOT IN (
+                SELECT thread_id FROM thread_meta
+                WHERE client_id = %s ORDER BY updated_at DESC LIMIT %s
             )
-            cur.execute(
-                """
-                DELETE FROM thread_meta
-                WHERE thread_id NOT IN (
-                    SELECT thread_id FROM thread_meta
-                    ORDER BY updated_at DESC
-                    LIMIT %s
-                )
-                """,
-                (MAX_HISTORY,)
-            )
+            RETURNING thread_id
+            """,
+            (client_id, client_id, MAX_HISTORY),
+        ).fetchall()
+
+    for row in stale:  # also free the saved graph state, so the database doesn't grow forever
+        try:
+            checkpointer.delete_thread(row["thread_id"])
+        except Exception:
+            pass
 
 
 # =========================
-# Function for FastAPI (blocking — single response)
-#
-# Every call is an independent trip query — the itinerary/final
-# agents only look at THIS run's state, never earlier turns, so each
-# UI-triggered generation gets its own fresh thread_id. This is what
-# keeps one sidebar entry = one query (no blended flights/hotels) and
-# keeps each thread's message history small (fast checkpoint writes).
+# Entry points used by the FastAPI backend
 # =========================
-
-def run_travel_agent(user_input: str, thread_id: str | None = None):
-    if not thread_id:
-        thread_id = f"user_{uuid.uuid4().hex}"
-
-    config = {
-        "configurable": {
-            "thread_id": thread_id
-        }
-    }
-
-    _record_thread_meta(thread_id, user_input)
-
-    result = travel_graph.invoke(
-        {
-            "messages": [
-                HumanMessage(content=user_input)
-            ],
-            "user_query": user_input,
-            "destination": "",
-            "flight_results": "",
-            "hotel_results": "",
-            "weather_results": "",
-            "currency_results": "",
-            "itinerary": "",
-            "llm_calls": 0
-        },
-        config=config
-    )
-
-    final_answer = result["messages"][-1].content
-
+def _result_fields(values: dict) -> dict:
+    """The graph-state fields exposed to API clients."""
     return {
-        "thread_id": thread_id,
-        "answer": final_answer,
-        "flight_results": result.get("flight_results"),
-        "hotel_results": result.get("hotel_results"),
-        "weather_results": result.get("weather_results"),
-        "currency_results": result.get("currency_results"),
-        "itinerary": result.get("itinerary"),
-        "llm_calls": result.get("llm_calls"),
-    }
-
-
-# =========================
-# Function for FastAPI (streaming — live per-node progress + live tokens)
-# =========================
-
-def stream_travel_agent(user_input: str, thread_id: str | None = None):
-    """
-    Generator version of run_travel_agent().
-
-    Yields dicts as the graph executes:
-      {"type": "node", "node": "<node_name>"}
-      {"type": "token", "node": "<node_name>", "content": "<text chunk>"}
-      {"type": "final", "thread_id": ..., "answer": ..., "flight_results": ...,
-       "hotel_results": ..., "weather_results": ..., "currency_results": ...,
-       "itinerary": ..., "llm_calls": ...}
-    """
-    if not thread_id:
-        thread_id = f"user_{uuid.uuid4().hex}"
-
-    config = {
-        "configurable": {
-            "thread_id": thread_id
-        }
-    }
-
-    _record_thread_meta(thread_id, user_input)
-
-    inputs = {
-        "messages": [
-            HumanMessage(content=user_input)
-        ],
-        "user_query": user_input,
-        "destination": "",
-        "flight_results": "",
-        "hotel_results": "",
-        "weather_results": "",
-        "currency_results": "",
-        "itinerary": "",
-        "llm_calls": 0
-    }
-
-    for mode, payload in travel_graph.stream(
-        inputs,
-        config=config,
-        stream_mode=["updates", "messages"]
-    ):
-        if mode == "updates":
-            for node_name in payload.keys():
-                yield {"type": "node", "node": node_name}
-
-        elif mode == "messages":
-            message_chunk, metadata = payload
-            content = getattr(message_chunk, "content", "") or ""
-            if content:
-                yield {
-                    "type": "token",
-                    "node": metadata.get("langgraph_node"),
-                    "content": content,
-                }
-
-    snapshot = travel_graph.get_state(config)
-    values = snapshot.values
-
-    final_answer = values["messages"][-1].content
-
-    yield {
-        "type": "final",
-        "thread_id": thread_id,
-        "answer": final_answer,
         "flight_results": values.get("flight_results"),
         "hotel_results": values.get("hotel_results"),
         "weather_results": values.get("weather_results"),
         "currency_results": values.get("currency_results"),
-        "itinerary": values.get("itinerary"),
+        "route": values.get("route"),
         "llm_calls": values.get("llm_calls"),
     }
 
 
-# =========================
-# Chat history support (list past threads + replay one thread)
-# =========================
+def run_travel_agent(user_input: str, client_id: str = ANONYMOUS, trip: dict | None = None) -> dict:
+    """Run the whole pipeline and return the final answer plus tool results.
 
-def list_threads(limit: int = MAX_HISTORY):
+    Every request gets its own thread (one sidebar entry = one query), owned by `client_id`.
+    Pass `trip` (from prepare_trip_request) to skip re-validating; otherwise the
+    request is validated here and RequestRejected is raised if it can't be planned.
     """
-    Returns [{"thread_id": ..., "title": ...}, ...], newest first.
-    Reads only from thread_meta — one fast indexed query, capped at
-    `limit` rows (defaults to MAX_HISTORY, kept in sync with the
-    pruning in _record_thread_meta).
+    trip = trip or prepare_trip_request(user_input)
+    thread_id = _new_thread_id()
+    _record_thread_meta(thread_id, user_input, client_id)
+
+    result = travel_graph.invoke(
+        _initial_state(user_input, trip),
+        config={"configurable": {"thread_id": thread_id}},
+    )
+    return {
+        "thread_id": thread_id,
+        "answer": result["messages"][-1].content,
+        **_result_fields(result),
+    }
+
+
+def stream_travel_agent(user_input: str, client_id: str = ANONYMOUS, trip: dict | None = None):
+    """Like run_travel_agent, but yields progress events as dicts.
+
+    Event types:
+      {"type": "route", "route": {...}}               - where the trip goes (first event; for the globe)
+      {"type": "node", "node": name}                  - a node finished
+      {"type": "token", "node": name, "content": str} - a streamed LLM token
+      {"type": "final", "thread_id", "answer", ...}   - the finished result
+    Validate first with prepare_trip_request() so a rejection can be returned
+    as a proper HTTP error before streaming starts.
     """
+    trip = trip or prepare_trip_request(user_input)
+    thread_id = _new_thread_id()
+    config = {"configurable": {"thread_id": thread_id}}
+    _record_thread_meta(thread_id, user_input, client_id)
+    yield {"type": "route", "route": trip["route"]}
+
+    for mode, payload in travel_graph.stream(
+        _initial_state(user_input, trip), config=config, stream_mode=["updates", "messages"]
+    ):
+        if mode == "updates":
+            for node_name in payload:
+                yield {"type": "node", "node": node_name}
+        else:
+            chunk, metadata = payload
+            content = getattr(chunk, "content", "") or ""
+            if content:
+                yield {"type": "token", "node": metadata.get("langgraph_node"), "content": content}
+
+    values = travel_graph.get_state(config).values
+    yield {
+        "type": "final",
+        "thread_id": thread_id,
+        "answer": values["messages"][-1].content,
+        **_result_fields(values),
+    }
+
+
+# =========================
+# Chat history
+# =========================
+def list_threads(client_id: str = ANONYMOUS, limit: int = MAX_HISTORY) -> list[dict]:
+    """Return this client's newest chats as [{"thread_id", "title"}, ...]."""
     with pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT thread_id, title FROM thread_meta ORDER BY updated_at DESC LIMIT %s",
-                (limit,)
-            )
-            rows = cur.fetchall()
-
+        rows = conn.execute(
+            "SELECT thread_id, title FROM thread_meta WHERE client_id = %s ORDER BY updated_at DESC LIMIT %s",
+            (client_id, limit),
+        ).fetchall()
     return [{"thread_id": r["thread_id"], "title": r["title"]} for r in rows]
 
 
-def get_thread_detail(thread_id: str):
-    """
-    Replays one thread's full checkpoint state for the Streamlit sidebar.
-    Returns None if the thread doesn't exist.
-    """
-    config = {"configurable": {"thread_id": thread_id}}
+def get_thread_detail(thread_id: str, client_id: str = ANONYMOUS) -> dict | None:
+    """Replay a saved chat, or None if it doesn't exist or belongs to someone else."""
+    with pool.connection() as conn:
+        owned = conn.execute(
+            "SELECT 1 FROM thread_meta WHERE thread_id = %s AND client_id = %s", (thread_id, client_id)
+        ).fetchone()
+    if not owned:
+        return None
 
     try:
-        snapshot = travel_graph.get_state(config)
+        snapshot = travel_graph.get_state({"configurable": {"thread_id": thread_id}})
     except Exception:
         return None
 
@@ -602,29 +571,12 @@ def get_thread_detail(thread_id: str):
         return None
 
     values = snapshot.values
-    messages = values.get("messages", [])
-
-    runs = []
-    current = None
-    for m in messages:
-        if isinstance(m, HumanMessage):
-            if current:
-                runs.append(current)
-            current = {"user": m.content, "candidates": []}
-        elif current is not None:
-            content = getattr(m, "content", "")
-            if content:
-                current["candidates"].append(content)
-    if current:
-        runs.append(current)
-
-    turns = [
-        {
-            "user": r["user"],
-            "assistant": r["candidates"][-1] if r["candidates"] else ""
-        }
-        for r in runs
-    ]
+    turns: list[dict] = []
+    for message in values.get("messages", []):
+        if isinstance(message, HumanMessage):
+            turns.append({"user": message.content, "assistant": ""})
+        elif turns and getattr(message, "content", ""):
+            turns[-1]["assistant"] = message.content  # last reply wins
 
     return {
         "turns": turns,
@@ -632,5 +584,6 @@ def get_thread_detail(thread_id: str):
         "hotel_results": values.get("hotel_results"),
         "weather_results": values.get("weather_results"),
         "currency_results": values.get("currency_results"),
+        "route": values.get("route"),
         "llm_calls": values.get("llm_calls", 0),
     }

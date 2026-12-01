@@ -1,5 +1,5 @@
 # TravelMind: Multi-Agent AI Travel Planner
-TravelMind is an end-to-end multi-agent AI platform designed to automate travel planning using Agentic AI and LLM-powered workflows. The application employs LangGraph for agent orchestration and LangChain for tool integration, enabling specialized agents to collaboratively generate personalized travel itineraries, recommend hotels and flights, provide weather insights, perform currency conversion, and retrieve location-based information. The backend is built with FastAPI, PostgreSQL, Docker, and LangSmith, following production-oriented software engineering practices.
+TravelMind is an end-to-end multi-agent AI platform that automates travel planning. Specialised agents (built with **LangGraph**) check live flights, hotels, weather and exchange rates in parallel, then a planner agent (an LLM served by **Groq**) writes a complete trip plan. The backend is **FastAPI** with **PostgreSQL** for saved trips, and the web UI is plain **HTML, CSS and JavaScript** with an interactive **3D globe** that draws your flight route. It is ready to deploy on **Vercel**.
 
 ## System Architecture
 ![System Architecture](assets/System_architecture.png)
@@ -8,6 +8,50 @@ TravelMind is an end-to-end multi-agent AI platform designed to automate travel 
     <img src="assets/Image1.png" width="900">
 </a>
 
+## ✨ Features
+- 🌍 **3D globe UI:** drag to spin it; when you plan a trip it flies to your route and animates a flight arc from origin to destination.
+- 🤖 **Parallel multi-agent pipeline:** flights, hotels, weather and currency agents run at the same time, then one planner writes the final answer (streamed live).
+- 🎫 **Boarding-pass flight cards**, hotel cards, weather tiles and an exchange-rate card.
+- 💬 **Private trip history:** every browser gets its own saved trips; nobody sees anyone else's.
+- 🛡️ **Honest by design:** it refuses what it cannot do instead of inventing an answer (see below).
+- 🧪 **Tested:** 281 offline unit tests, an API health-check script and a live evaluation script.
+
+## 🛡️ Safeguards (no made-up answers)
+| Situation | What TravelMind does |
+|---|---|
+| Date in the past, or an impossible date (31 Feb) | Refuses with a clear reason (HTTP 400) |
+| Not a trip request, a fictional place (Atlantis, Narnia), same origin and destination | Refuses before using any API |
+| You give only a **month** ("January 2027") | Never invents a day; plans for the month and links to month-wide fare search |
+| Exact date that is today or tomorrow | Shows real live flights |
+| Any later date, a month, or no date | Does **not** show today's flights as if they matched; shows a note and real Google Flights / Skyscanner links for your date |
+| Weather for a future trip | Shows the **typical** weather of that month (average of past years, never a fake forecast) |
+| Hotels | Shows only the name and address returned by the API; no invented prices or amenities |
+| LLM or API temporarily down | Says the planner is unavailable (HTTP 503) instead of guessing |
+
+## 🧠 How it works
+```text
+Browser (public/)  ──►  FastAPI (backend/fastapi.py)
+                            │
+                  1. understand + validate the request (rules + LLM)
+                            │
+          2. in parallel:  flight_agent │ hotel_agent │ weather_agent │ currency_agent
+                            │
+                  3. final_agent (LLM) writes the plan, streamed back as it is generated
+                            │
+                  4. PostgreSQL stores the trip (per browser) for the history sidebar
+```
+
+| Layer | Technology |
+|---|---|
+| Agents / orchestration | LangGraph |
+| LLM | Groq (`openai/gpt-oss-120b`, falls back to `gpt-oss-20b` when rate-limited) |
+| Backend | FastAPI, Uvicorn |
+| Database | PostgreSQL (LangGraph checkpoints + trip history) |
+| Live data | AviationStack (flights), Geoapify (hotels, geocoding), WeatherAPI (current weather), Open-Meteo (typical monthly weather), open.er-api.com (currency) |
+| Frontend | HTML, CSS, vanilla JavaScript, canvas 3D globe (no frameworks) |
+| Hosting | Vercel (static UI + Python serverless function) |
+| CI/CD (optional) | Jenkins + SonarQube (see below) |
+
 ## 📂 Project Structure
 
 ```text
@@ -15,7 +59,11 @@ TravelMind-Multi-Agent-AI-Travel-Planner/
 │
 ├── agent/
 │   ├── __init__.py
-│   └── agent.py
+│   ├── agent.py              # LangGraph pipeline, LLM setup, saved trips
+│   └── validation.py         # request understanding and refusal rules
+│
+├── api/
+│   └── index.py              # Vercel serverless entrypoint
 │
 ├── assets/
 │   ├── Image1.png
@@ -26,21 +74,31 @@ TravelMind-Multi-Agent-AI-Travel-Planner/
 │   └── Video.mp4
 │
 ├── backend/
-│   └── fastapi.py
+│   └── fastapi.py            # FastAPI app (API + serves public/ locally)
 │
 ├── common/
 │   ├── __init__.py
 │   ├── custom_exceptions.py
 │   └── logger.py
 │
-├── config/
-│   ├── __init__.py
-│   └── settings.py
-│
 ├── custom_jenkins/
 │   └── Dockerfile
 │
 ├── logs/
+│
+├── public/                   # Web UI: plain HTML, CSS and JavaScript
+│   ├── index.html
+│   ├── styles.css
+│   ├── app.js
+│   ├── globe.js              # the interactive 3D globe (canvas, no libraries)
+│   ├── globe-data.js         # generated land mask for the globe
+│   ├── parsers.js
+│   └── favicon.svg
+│
+├── scripts/
+│   └── make_land_mask.py     # regenerates public/globe-data.js
+│
+├── tests/                    # pytest suite (offline, no API keys needed)
 │
 ├── tools/
 │   ├── __init__.py
@@ -50,20 +108,26 @@ TravelMind-Multi-Agent-AI-Travel-Planner/
 │   ├── tavily_tool.py
 │   └── weather_tool.py
 │
-├── .env
+├── .env                      # your secrets (never commit this)
 ├── .gitignore
-├── app.py
+├── check_apis.py             # one-command health check of every external API
+├── evaluate.py               # live end-to-end evaluation (resumable, token-budgeted)
 ├── Jenkinsfile
 ├── LICENSE
+├── pytest.ini
 ├── README.md
 ├── requirements.txt
-└── setup.py
+├── requirements-dev.txt
+├── setup.py
+└── vercel.json
 ```
+
 # 🛠️ Setup Instructions
 
 ### 1. Clone the Repository
 ```bash
 git clone https://github.com/Iamdeepaksaxena/TravelMind-Multi-Agent-AI-Travel-Planner.git
+cd TravelMind-Multi-Agent-AI-Travel-Planner
 ```
 
 ### 2. Create and Activate a Virtual Environment
@@ -72,26 +136,96 @@ git clone https://github.com/Iamdeepaksaxena/TravelMind-Multi-Agent-AI-Travel-Pl
 python -m venv venv
 venv\Scripts\activate
 ```
+#### On Linux / macOS
+```bash
+python3 -m venv venv
+source venv/bin/activate
+```
+
 ### 3. Install Dependencies
 ```bash
-pip install -e .
+pip install -r requirements.txt
 ```
 
 ### 4. Configure Environment Variables
-Create a `.env` file in the project root and add the required API keys before running the application.
+Create a `.env` file in the project root and add your API keys:
+```env
+GROQ_API_KEY=...             # https://console.groq.com
+DATABASE_URL=postgresql://user:password@host:5432/dbname   # PostgreSQL (saved trips)
+WEATHER_API_KEY=...          # https://www.weatherapi.com
+GEOAPIFY_API_KEY=...         # https://www.geoapify.com
+AVIATIONSTACK_API_KEY=...    # https://aviationstack.com
+TAVILY_API_KEY=...           # optional, https://tavily.com
+DEFAULT_ORIGIN_IATA=DEL      # optional, departure airport when none is given
+GROQ_MODEL=openai/gpt-oss-120b            # optional (default shown)
+GROQ_FALLBACK_MODEL=openai/gpt-oss-20b    # optional (used when the main model is rate-limited)
+LANGSMITH_TRACING=false      # optional; set true only with a valid LangSmith key
+```
 
-### 5. Run the FastAPI Backend
-Open the **first terminal** and run:
+### 5. Check That Every API Works
+```bash
+python check_apis.py
+```
+
+### 6. Run the Application
+The FastAPI backend also serves the web UI, so there is **only one terminal to run** (no separate frontend):
 ```bash
 uvicorn backend.fastapi:app --reload
 ```
-Now FastAPI backend will be started and now open a new another terminal to run streamlit code:
+Open http://localhost:8000
 
-### 6. Run the Streamlit Frontend
-Open a **second terminal**, activate the virtual environment, and run:
+### 7. Run the Tests (optional)
 ```bash
-streamlit run app.py
+pip install -r requirements-dev.txt
+python -m pytest
 ```
+
+> Free-tier limits to know about: Groq allows about 200,000 tokens per model per day (one plan uses roughly 2,500), and AviationStack's free plan only returns live flights from today until tomorrow.
+
+## 🔌 API
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/api/travel` | Plan a trip; returns the finished plan as JSON. Body: `{"message": "..."}` |
+| `POST` | `/api/travel/stream` | Same, streamed as newline-delimited JSON events (`route`, `node`, `token`, `final`, `error`) |
+| `GET` | `/api/threads` | The current browser's saved trips |
+| `GET` | `/api/threads/{id}` | One saved trip (only if it belongs to this browser) |
+| `GET` | `/api/health` | Health check |
+
+The browser sends an anonymous `X-Client-Id` header (generated once and kept in `localStorage`) so each browser only sees its own trips. Errors always look like `{"success": false, "error": "..."}`: `400` means the request can't be planned (the message says why), `503` means the planner is temporarily unavailable.
+
+## 🧪 Testing and evaluation
+- `python -m pytest` runs 281 offline unit tests (date rules, request validation, routing, weather, currency, flight notes, parsers) in about a second.
+- `python check_apis.py` calls every external service once and reports which ones work.
+- `python evaluate.py` runs 98 real queries (78 trip requests in many phrasings and 20 requests that must be refused) through the live system and writes `eval_results.json`. It counts LLM tokens and **stops before Groq's daily limit**; run it again later and it resumes where it stopped.
+
+Last full run on the author's own test set: **77 of 78 trip requests produced a complete plan (98.7%)** and **19 of 20 invalid requests were correctly refused (95%)**. The two misses were bugs found by this run and fixed afterwards. "Complete" means no error and all six plan sections present; it does not grade the quality of the writing.
+
+## ☁️ Deploy to Vercel
+
+The UI in `public/` is served as static files and the FastAPI app runs as a serverless
+function (`api/index.py`), so one Vercel project hosts everything.
+
+1. Push the repository to GitHub and **Import** it in Vercel (framework preset: *Other*; leave build command and output directory empty).
+2. Add these **Environment Variables** (Project -> Settings -> Environment Variables):
+
+   | Name | Required |
+   |---|---|
+   | `GROQ_API_KEY` | yes |
+   | `DATABASE_URL` | yes (use a database that stays online, such as Neon or Supabase) |
+   | `WEATHER_API_KEY` | yes |
+   | `GEOAPIFY_API_KEY` | yes |
+   | `AVIATIONSTACK_API_KEY` | yes |
+   | `TAVILY_API_KEY`, `DEFAULT_ORIGIN_IATA`, `GROQ_MODEL`, `GROQ_FALLBACK_MODEL` | optional |
+   | `LANGSMITH_TRACING=false` | recommended |
+
+3. Deploy, then open `https://<your-app>.vercel.app/api/health` (it should return `{"status":"ok"...}`) and try a trip.
+
+Notes:
+- Render's free PostgreSQL expires after a short time; Neon or Supabase free databases do not.
+- A plan takes about 20 to 30 seconds; the function is configured with `maxDuration: 60` in `vercel.json` (the Hobby plan maximum).
+- If `/api/...` returns an error, open **Deployments -> Functions -> Logs** in Vercel. The usual causes are a missing environment variable or an unreachable `DATABASE_URL`.
+- Anyone with your URL can use your API keys. Add rate limiting or authentication before sharing it widely.
 
 ## For CI/CD Pipeline and deployement Phase
 ## WSL Installation

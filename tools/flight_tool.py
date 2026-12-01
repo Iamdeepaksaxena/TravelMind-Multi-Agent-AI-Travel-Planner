@@ -1,6 +1,8 @@
+"""Live flight search (AviationStack) with natural-language route parsing."""
 import os
 import re
-import certifi
+from datetime import date, timedelta
+
 import airportsdata
 import pycountry
 import requests
@@ -13,9 +15,6 @@ from common.custom_exceptions import CustomException
 logger = get_logger(__name__)
 
 load_dotenv()
-
-os.environ["SSL_CERT_FILE"] = certifi.where()
-os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
 API_KEY = os.getenv("AVIATIONSTACK_API_KEY")
 
@@ -312,6 +311,13 @@ CITY_MAIN_AIRPORT = {
     "pondicherry": "PNY", "puducherry": "PNY",
     "shimla": "SLV",
 
+    # --- India: states / regions travellers name instead of a city ---
+    "kerala": "COK",
+    "ladakh": "IXL", "leh ladakh": "IXL",
+    "kashmir": "SXR",
+    "rajasthan": "JAI",
+    "andaman": "IXZ", "andaman and nicobar": "IXZ",
+
     # --- East / Southeast Asia ---
     "tokyo": "NRT",
     "osaka": "KIX",
@@ -364,7 +370,7 @@ CITY_MAIN_AIRPORT = {
     "helsinki": "HEL",
 
     # --- North America ---
-    "new york": "JFK",
+    "new york": "JFK", "new york city": "JFK", "nyc": "JFK",
     "los angeles": "LAX",
     "san francisco": "SFO",
     "chicago": "ORD",
@@ -400,7 +406,14 @@ CITY_MAIN_AIRPORT = {
 }
 
 
+def is_indian_city(name: str) -> bool:
+    """True if `name` is a city/region we know has an Indian airport."""
+    iata = CITY_MAIN_AIRPORT.get(str(name).strip().lower())
+    return bool(iata and AIRPORTS.get(iata, {}).get("country") == "IN")
+
+
 def clean_text(text: str) -> str:
+    """Lowercase, strip punctuation and drop filler words like "trip" or "hotel"."""
     text = text.lower().strip()
     text = re.sub(r"[^a-z0-9\s]", " ", text)
     text = re.sub(r"\s+", " ", text)
@@ -413,7 +426,8 @@ def clean_text(text: str) -> str:
     return " ".join(words).strip()
 
 
-def country_name_to_code(text: str):
+def country_name_to_code(text: str) -> str | None:
+    """Map a country name or alias (even inside longer text) to its ISO alpha-2 code."""
     text = clean_text(text)
 
     if text in COUNTRY_ALIASES:
@@ -439,6 +453,7 @@ def country_name_to_code(text: str):
 
 
 def airport_country_matches(airport: dict, country_code: str) -> bool:
+    """True if an airportsdata record belongs to the given country code."""
     airport_country = str(airport.get("country", "")).upper().strip()
 
     if airport_country == country_code:
@@ -454,7 +469,8 @@ def airport_country_matches(airport: dict, country_code: str) -> bool:
     return False
 
 
-def get_best_airport_for_country(country_code: str):
+def get_best_airport_for_country(country_code: str) -> str | None:
+    """Pick the main international airport of a country (preferred list, then scoring)."""
     preferred = COUNTRY_MAIN_AIRPORT.get(country_code)
 
     if preferred and preferred in AIRPORTS:
@@ -506,20 +522,28 @@ def resolve_location_to_iata(location: str):
 
     raw_location = location.strip()
 
-    # Direct IATA code
-    if re.fullmatch(r"[A-Za-z]{3}", raw_location):
-        code = raw_location.upper()
-        if code in AIRPORTS:
-            return code
-
     location_clean = clean_text(raw_location)
 
     if not location_clean:
         return None
 
-    # City preferred airport
+    # Known city names win over 3-letter IATA lookalikes
+    # (e.g. "goa" is Goa, India - not GOA = Genoa, Italy).
     if location_clean in CITY_MAIN_AIRPORT:
         return CITY_MAIN_AIRPORT[location_clean]
+
+    # Known country names/aliases also beat IATA lookalikes ("usa" is the United
+    # States, not Concord Regional Airport).
+    if location_clean in COUNTRY_ALIASES:
+        airport = get_best_airport_for_country(COUNTRY_ALIASES[location_clean])
+        if airport:
+            return airport
+
+    # Direct IATA code
+    if re.fullmatch(r"[A-Za-z]{3}", raw_location):
+        code = raw_location.upper()
+        if code in AIRPORTS:
+            return code
 
     # Country preferred airport
     country_code = country_name_to_code(location_clean)
@@ -536,16 +560,18 @@ def resolve_location_to_iata(location: str):
         name = str(airport.get("name", "")).lower().strip()
 
         score = 0
+        whole_word = re.compile(rf"\b{re.escape(location_clean)}\b")
 
         if city == location_clean:
             score += 100
-        elif location_clean in city:
+        elif len(location_clean) >= 4 and whole_word.search(city):
             score += 70
 
-        if location_clean in name:
+        if len(location_clean) >= 4 and whole_word.search(name):
             score += 50
 
-        if "international" in name:
+        # Tie-breaker only: must never turn a non-match into a match.
+        if score > 0 and "international" in name:
             score += 10
 
         if score > 0:
@@ -558,7 +584,7 @@ def resolve_location_to_iata(location: str):
     return None
 
 
-def find_location_mentions(query: str):
+def find_location_mentions(query: str) -> list[str]:
     """
     Finds country or city names inside a natural language query.
     """
@@ -590,7 +616,7 @@ def find_location_mentions(query: str):
     return unique_mentions
 
 
-def parse_route(query: str):
+def parse_route(query: str) -> tuple[str | None, str | None]:
     """
     Returns:
     dep_iata, arr_iata
@@ -703,7 +729,8 @@ def parse_route(query: str):
     return None, None
 
 
-def format_flight(flight: dict):
+def format_flight(flight: dict) -> str:
+    """Render one AviationStack flight record as the text block the UI parses."""
     airline = flight.get("airline", {}).get("name") or "Unknown airline"
     flight_number = flight.get("flight", {}).get("iata") or "Unknown flight number"
     status = flight.get("flight_status") or "Unknown"
@@ -801,56 +828,82 @@ def search_flights(query: str, limit: int = 10):
 
     if not flight_data:
         logger.warning(f"No live flight data found for route {dep_iata} -> {arr_iata}")
-        return [f"No active flights found for route {dep_iata} -> {arr_iata}"]
+        return []
 
     return [format_flight(flight) for flight in flight_data[:limit]]
 
 
+def flight_search_links(dep_iata: str, arr_iata: str, travel_date: str) -> list[str]:
+    """Return live-search links (Google Flights, Skyscanner) for one route and date.
 
-# if __name__ == "__main__":
-#     print("=" * 80)
-#     print("Flight Search Tester")
-#     print("Type 'exit' to quit.")
-#     print("=" * 80)
+    `travel_date` is ISO (YYYY-MM-DD). These open the real fare/schedule search
+    for that exact day, which our live-flight API cannot provide for future dates.
+    """
+    compact = travel_date[2:].replace("-", "")  # 2027-01-15 -> 270115
+    return [
+        "- Google Flights: "
+        f"https://www.google.com/travel/flights?q=Flights%20from%20{dep_iata}%20to%20{arr_iata}%20on%20{travel_date}",
+        f"- Skyscanner: https://www.skyscanner.co.in/transport/flights/{dep_iata.lower()}/{arr_iata.lower()}/{compact}/",
+    ]
 
-#     while True:
-#         try:
-#             query = input("\nEnter your flight query: ").strip()
 
-#             if query.lower() in {"exit", "quit", "q"}:
-#                 print("Exiting...")
-#                 break
+NO_FLIGHTS_PREFIX = "No live flight data available"  # every "no flights" message starts with this
+LIVE_WINDOW_DAYS = 1  # the live-flight API only covers flights from today to about tomorrow
 
-#             if not query:
-#                 print("Please enter a valid query.")
-#                 continue
 
-#             print("\n" + "-" * 80)
-#             print("Parsing Route...")
-#             dep_iata, arr_iata = parse_route(query)
-#             print(f"Departure IATA : {dep_iata}")
-#             print(f"Arrival IATA   : {arr_iata}")
+def flight_month_links(dep_iata: str, arr_iata: str, month_text: str) -> list[str]:
+    """Search links for a whole month (e.g. "January 2027"), where the traveller picks the day."""
+    query = f"Flights%20from%20{dep_iata}%20to%20{arr_iata}%20in%20{month_text.replace(' ', '%20')}"
+    return [
+        f"- Google Flights (compare prices across the month): https://www.google.com/travel/flights?q={query}",
+        f"- Skyscanner (choose 'Whole month' / cheapest dates): https://www.skyscanner.co.in/transport/flights/{dep_iata.lower()}/{arr_iata.lower()}/",
+    ]
 
-#             print("\nSearching live flights...\n")
 
-#             flights = search_flights(query)
+def future_flight_note(
+    origin: str,
+    destination: str,
+    start_date: str | None,
+    today: date | None = None,
+    travel_month: str | None = None,
+) -> str | None:
+    """Explain why live flights can't be shown, or return None when they are valid.
 
-#             if not flights:
-#                 print("No flights found.")
-#             else:
-#                 print(f"Found {len(flights)} flight(s)\n")
+    Live flights are only shown when they match what the traveller asked for: an
+    exact date that is today or tomorrow. For a later exact date, a whole month,
+    or no date at all, today's flights would be misleading, so this returns a note
+    (starting with NO_FLIGHTS_PREFIX) with real search links instead.
+    """
+    today = today or date.today()
+    dep_iata, arr_iata = parse_route(f"flights from {origin} to {destination}")
+    has_route = bool(dep_iata and arr_iata)
+    why = "our flight data source only covers flights from today until tomorrow"
 
-#                 for idx, flight in enumerate(flights, start=1):
-#                     print("=" * 80)
-#                     print(f"Flight {idx}")
-#                     print("=" * 80)
-#                     print(flight)
-#                     print()
+    if start_date:
+        travel_day = date.fromisoformat(start_date)
+        if travel_day <= today + timedelta(days=LIVE_WINDOW_DAYS):
+            return None
+        note = f"{NO_FLIGHTS_PREFIX} for {travel_day:%d %b %Y}: {why}, so real schedules and fares for that date can't be shown."
+        if has_route:
+            note += f"\n\nSearch live flights for {dep_iata} -> {arr_iata} on {start_date}:\n" + "\n".join(
+                flight_search_links(dep_iata, arr_iata, start_date)
+            )
+        return note
 
-#         except KeyboardInterrupt:
-#             print("\nExiting...")
-#             break
+    if travel_month:
+        year, month = (int(part) for part in travel_month.split("-"))
+        label = date(year, month, 1).strftime("%B %Y")
+        note = (
+            f"{NO_FLIGHTS_PREFIX} for {label}: you gave a month, not an exact travel date, and {why}. "
+            "Pick the day that suits your budget, then check real fares."
+        )
+        if has_route:
+            note += f"\n\nCompare {dep_iata} -> {arr_iata} across {label}:\n" + "\n".join(
+                flight_month_links(dep_iata, arr_iata, label)
+            )
+        return note
 
-#         except Exception as e:
-#             logger.exception("Unexpected error while searching flights.")
-#             print(f"\nError: {e}")
+    note = f"{NO_FLIGHTS_PREFIX}: no travel date was given, and {why}. Choose a date to see real flights."
+    if has_route:
+        note += f"\n\nSearch {dep_iata} -> {arr_iata}:\n" + "\n".join(flight_month_links(dep_iata, arr_iata, "the next few months")[:1])
+    return note
