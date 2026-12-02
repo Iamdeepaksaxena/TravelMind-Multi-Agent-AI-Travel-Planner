@@ -121,7 +121,7 @@ def test_get_weather_formats_the_report(monkeypatch):
     }
     monkeypatch.setattr(weather_tool.requests, "get", lambda *a, **k: FakeResponse(payload))
     report = weather_tool.get_weather("Delhi")
-    assert report.startswith("Weather Information")
+    assert report.startswith("Current Weather (right now")
     for expected in ("City: Delhi", "Country: India", "Temperature: 24.5 °C", "Condition: Sunny", "Humidity: 40%"):
         assert expected in report
 
@@ -209,3 +209,48 @@ def test_geocoder_adds_india_for_known_indian_cities_only(monkeypatch):
     maps_tool.geocode("Paris")
     maps_tool.geocode("new york city")
     assert asked == ["delhi india", "Paris", "new york city"]
+
+
+# ---------- hotel location + website ----------
+def hotel(name="Hotel Taj", website=None, lat=15.3, lon=74.08, contact=None):
+    return {"properties": {"name": name, "formatted": "1 Beach Road, Goa", "lat": lat, "lon": lon, "website": website,
+                           "contact": contact or {}, "categories": ["accommodation.hotel"]}}
+
+
+def test_a_hotel_block_has_its_location_for_the_map_button():
+    text = maps_tool._format_place(1, hotel())
+    assert "Location: 15.300000,74.080000" in text and "Website:" not in text
+    assert text.index("Address:") < text.index("Location:") < text.index("Categories:")
+
+
+def test_a_hotel_with_a_website_gets_a_website_line():
+    assert "Website: https://taj.example" in maps_tool._format_place(1, hotel(website="https://taj.example"))
+
+
+@pytest.mark.parametrize("given, shown", [("taj.example", "https://taj.example"), ("www.taj.example", "https://www.taj.example"),
+                                          ("http://taj.example", "http://taj.example"), ("  HTTPS://Taj.Example ", "HTTPS://Taj.Example")])
+def test_websites_are_made_into_full_urls(given, shown):
+    assert f"Website: {shown}" in maps_tool._format_place(1, hotel(website=given))
+
+
+def test_the_website_can_come_from_the_contact_details():
+    assert "Website: https://c.example" in maps_tool._format_place(1, hotel(contact={"website": "https://c.example"}))
+
+
+@pytest.mark.parametrize("empty", [None, "", "   "])
+def test_an_empty_website_adds_no_line(empty):
+    assert "Website:" not in maps_tool._format_place(1, hotel(website=empty))
+
+
+def test_a_hotel_without_coordinates_has_no_location_line():
+    assert "Location:" not in maps_tool._format_place(1, hotel(lat=None, lon=None))
+
+
+def test_hotels_with_a_name_and_a_website_come_first(monkeypatch):
+    monkeypatch.setattr(maps_tool, "API_KEY", "test-key")
+    monkeypatch.setattr(maps_tool, "geocode", lambda city: {"place_id": "p1", "lon": 74.0, "lat": 15.3})
+    asked = []
+    rows = [hotel("A"), hotel(None), hotel("B", website="b.example"), hotel("C"), hotel("D", website="d.example"), hotel("E")]
+    monkeypatch.setattr(maps_tool, "_fetch_places", lambda category, area, limit: asked.append(limit) or rows)
+    names = [block.split("\n")[0] for block in maps_tool.search_places("accommodation.hotel", "goa", limit=3)]
+    assert names == ["1. B", "2. D", "3. A"] and asked == [12]    # asks for 4x, keeps the best 3 in their original order

@@ -8,22 +8,37 @@ table powers the chat-history sidebar.
 import operator
 import os
 import uuid
+from datetime import date
 from typing import Annotated, TypedDict
 
 import certifi
 from dotenv import load_dotenv
+from groq import RateLimitError
 from langchain_core.callbacks import UsageMetadataCallbackHandler
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
-from groq import RateLimitError
 from langchain_groq import ChatGroq
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
+from agent.validation import (  # noqa: F401 (RequestRejected re-exported)
+    PlannerUnavailable,
+    RequestRejected,
+    day_labels,
+    month_label,
+    understand_followup,
+    understand_request,
+)
 from tools.currency_tool import convert_currency, currency_for_destination
-from agent.validation import RequestRejected, day_labels, month_label, understand_request  # noqa: F401 (RequestRejected re-exported)
-from tools.flight_tool import DEFAULT_ORIGIN_IATA, NO_FLIGHTS_PREFIX, future_flight_note, search_flights
+from tools.fare_tool import fare_plan
+from tools.flight_tool import (
+    DEFAULT_ORIGIN_IATA,
+    NO_FLIGHTS_PREFIX,
+    NOTE_PREFIX,
+    future_flight_note,
+    search_flights,
+)
 from tools.maps_tool import search_places
 from tools.weather_tool import get_weather_for_trip
 
@@ -58,7 +73,7 @@ NO_FLIGHTS_TEXT = f"{NO_FLIGHTS_PREFIX} for this route."
 NO_HOTELS_PREFIX = "No hotels found"
 
 
-# Counts tokens per model for every LLM call (used by evaluate.py to respect Groq's daily limit).
+# Counts tokens per model for every LLM call (used by scripts/evaluate.py to respect Groq's daily limit).
 usage_tracker = UsageMetadataCallbackHandler()
 
 
@@ -111,6 +126,7 @@ class TravelState(TypedDict):
     travel_month: str | None  # "YYYY-MM" when the user gave only a month
     trip_days: int | None
     route: dict | None  # {"origin": {name, lat, lon} | None, "destination": {...}} for the 3D globe
+    suggested_date: str | None  # a date with fares, suggested when the traveller gave only a month
     flight_results: str
     hotel_results: str
     weather_results: str
@@ -134,8 +150,14 @@ def _is_missing(text: str, placeholder: str) -> bool:
 
 def _compact_flight(entry: str) -> str:
     """One-line summary of a flight block, so the LLM prompt stays small."""
-    if entry.startswith(NO_FLIGHTS_PREFIX):
+    if entry.startswith((NO_FLIGHTS_PREFIX, NOTE_PREFIX)):
         return entry  # a note, not a flight
+    if entry.startswith("Kind: leg"):
+        leg = dict(line.split(": ", 1) for line in entry.splitlines() if ": " in line)
+        day = date.fromisoformat(leg["Date"]).strftime("%a %d %b %Y")  # "Sat 20 Feb 2027"
+        return (f"{leg.get('Leg')} on {day}: {leg.get('From')} to {leg.get('To')}, {leg.get('Airline')} "
+                f"{leg.get('Flight')}, departs {leg.get('Departs')}, {leg.get('Stops')} stop(s), "
+                f"{leg.get('Duration')} min, fare Rs {leg.get('Fare')}")
     fields: dict[tuple[str, str], str] = {}
     section = "top"
     for line in entry.splitlines():
@@ -156,7 +178,8 @@ def _compact_flight(entry: str) -> str:
 
 def _compact_hotel(entry: str) -> str:
     """Hotel name and address only (drops the category tags)."""
-    lines = [ln.strip() for ln in entry.splitlines() if ln.strip() and not ln.startswith("Categories:")]
+    skipped = ("Categories:", "Location:", "Website:")  # shown on the Hotels tab only, never in the plan
+    lines = [ln.strip() for ln in entry.splitlines() if ln.strip() and not ln.startswith(skipped)]
     return " | ".join(lines)
 
 
@@ -165,11 +188,15 @@ def _for_llm(text: str, compact) -> str:
     return "\n".join(compact(e) for e in (text or "").split(LIST_ENTRY_SEPARATOR) if e.strip())
 
 
-def _initial_state(user_input: str, trip: dict) -> dict:
-    """Build the starting graph state from the user request and validated trip details."""
+def _initial_state(user_input: str, trip: dict, user_query: str | None = None) -> dict:
+    """Build the starting graph state from the user message and validated trip details.
+
+    `user_input` is what the user typed (shown in the chat); `user_query` is what the planner
+    reads (for a follow-up it also contains the original request, so budget and preferences carry over).
+    """
     return {
         "messages": [HumanMessage(content=user_input)],
-        "user_query": user_input,
+        "user_query": user_query or user_input,
         "origin": trip["origin"],
         "destination": trip["destination"],
         "start_date": trip["start_date"],
@@ -177,6 +204,7 @@ def _initial_state(user_input: str, trip: dict) -> dict:
         "travel_month": trip["travel_month"],
         "trip_days": trip["trip_days"],
         "route": trip["route"],
+        "suggested_date": None,
         "flight_results": "",
         "hotel_results": "",
         "weather_results": "",
@@ -193,16 +221,30 @@ def _new_thread_id() -> str:
 # Graph nodes
 # =========================
 def flight_agent(state: TravelState):
-    """Search live flights from the trip's origin (default: home airport) to its destination."""
+    """Flights for the trip.
+
+    Today/tomorrow: live flights. Later dates or a whole month: day-by-day fares (cheapest days, and a
+    suggested date). If there are no fares: a clear note with real search links. Today's flights are never
+    shown for a later date, because they would be misleading.
+    """
     origin = state["origin"] or DEFAULT_ORIGIN_IATA
     destination = state["destination"]
+    suggested_date = None
 
-    # Live flights are shown only when they match the requested date (today/tomorrow);
-    # otherwise today's flights would be misleading, so show a note + real search links.
     note = future_flight_note(origin, destination, state["start_date"], travel_month=state["travel_month"])
-    flights = [] if note else search_flights(f"flights from {origin} to {destination}")
+    if note is None:
+        flights = search_flights(f"flights from {origin} to {destination}")
+        entries = flights or [NO_FLIGHTS_TEXT]
+    elif plan := fare_plan(
+        origin, destination, state["start_date"], state["end_date"], state["travel_month"], state["trip_days"]
+    ):
+        entries, suggested_date = plan["entries"], plan["suggested_date"]
+    else:
+        entries = [note]
+
     return {
-        "flight_results": note or (LIST_ENTRY_SEPARATOR.join(flights) if flights else NO_FLIGHTS_TEXT),
+        "flight_results": LIST_ENTRY_SEPARATOR.join(entries),
+        "suggested_date": suggested_date,
         "messages": [AIMessage(content="Flight results fetched.")],
         "llm_calls": 1,
     }
@@ -224,10 +266,10 @@ def hotel_agent(state: TravelState):
 
 
 def weather_agent(state: TravelState):
-    """Current weather for imminent trips, typical (historical) weather for the trip's month otherwise."""
+    """Real forecast for trips starting in the next days, typical (historical) weather for the trip's month otherwise."""
     return {
         "weather_results": get_weather_for_trip(
-            state["destination"], state["start_date"], state["travel_month"]
+            state["destination"], state["start_date"], state["travel_month"], trip_days=state["trip_days"]
         ),
         "messages": [AIMessage(content="Weather fetched.")],
         "llm_calls": 1,
@@ -255,11 +297,25 @@ def currency_agent(state: TravelState):
     }
 
 
+def _more_flights_rule(state: TravelState) -> str:
+    """Decided in code, not left to the LLM: it must list other flights only when the data really has them."""
+    if "More flights on" in state.get("flight_results", ""):
+        return (
+            "- The flight data has a 'More flights' list. After the table add 'Other flights on the same route' with "
+            "exactly those flights (airline, flight number, departs, arrives). Say it is the usual schedule, without fares, "
+            "not confirmed for the date."
+        )
+    return (
+        "- No other flights are known for this route. Do NOT add an 'other flights' list and do NOT mention any flight "
+        "that is not in the flight data."
+    )
+
+
 def _data_rules(state: TravelState) -> str:
     """Prompt rules telling the LLM whether flight/hotel data really exists."""
     flight_rule = (
-        "- Flight data for this trip is NOT available (see the flight note above). Say so plainly in the "
-        "flight section, include any booking links from that note, and never invent flights, times or fares."
+        "- Flight data for this trip is NOT available (see the flight note above). Say so plainly in the flight "
+        "section, include the booking links from that note, and never invent flights, times or fares."
         if _is_missing(state["flight_results"], NO_FLIGHTS_PREFIX)
         else "- Real flight data is provided above; use it."
     )
@@ -272,24 +328,38 @@ def _data_rules(state: TravelState) -> str:
     return (
         "- Only mention flight numbers, airlines, prices or hotel names that appear "
         "literally in the data above.\n"
-        f"{flight_rule}\n{hotel_rule}"
+        "- Use the Outbound and Return flights exactly as given (airline, flight number, departure time, stops, "
+        "duration, fare). If no Return flight is given, never invent one: tell the traveller to check the search links. "
+        "The data says HOW MANY stops a flight has but not WHERE; never name a stop airport. Never work out or "
+        "guess arrival times: give the departure time and the duration only.\n"
+        f"{_more_flights_rule(state)}\n{flight_rule}\n{hotel_rule}"
     )
 
 
 def _trip_details(state: TravelState) -> str:
     """Route and date facts for the planner prompt, including how to label itinerary days."""
-    origin = state["origin"] or f"not specified (assume {DEFAULT_ORIGIN_IATA})"
+    origin = state.get("origin") or f"not specified (assume {DEFAULT_ORIGIN_IATA})"
     lines = [f"- Route: {origin} to {state['destination']}."]
-    if state["trip_days"]:
+    if state.get("trip_days"):
         lines.append(f"- Trip length: {state['trip_days']} days.")
 
-    if state["start_date"]:
+    if state.get("start_date"):
         lines.append(f"- Departure: {state['start_date']}; return: {state['end_date'] or 'not specified'}.")
-        labels = day_labels(state["start_date"], state["trip_days"])
+        labels = day_labels(state.get("start_date"), state.get("trip_days"))
         if labels:
             lines.append("- Label the itinerary days exactly like this: " + "; ".join(labels) + ".")
         lines.append("- Plan around these real dates (weekday, season, local conditions).")
-    elif state["travel_month"]:
+    elif state.get("travel_month") and state.get("suggested_date"):
+        suggested = state["suggested_date"]
+        lines.append(
+            f"- Travel month: {month_label(state['travel_month'])}. The traveller gave only a month. Fares exist for "
+            f"many days, so use {suggested} (the cheapest day found) as the SUGGESTED departure date: say it is a "
+            "suggestion they can change, and plan around it."
+        )
+        labels = day_labels(suggested, state.get("trip_days"))
+        if labels:
+            lines.append("- Label the itinerary days exactly like this: " + "; ".join(labels) + ".")
+    elif state.get("travel_month"):
         lines.append(
             f"- Travel month: {month_label(state['travel_month'])}. The traveller has NOT chosen an exact day, "
             "so do NOT assume or invent a departure date. Label itinerary days 'Day 1', 'Day 2'... and plan "
@@ -338,9 +408,11 @@ Rules:
 - Keep the whole answer under about 650 words: compact tables and short bullets, no filler.
 - Be clear, practical and budget-aware. If the stated budget is clearly too low for this trip, say so plainly and suggest what to cut.
 - Flight prices are never provided. Tell the user to verify dates, fares and availability on the airline or a booking site. Never say anything is booked or guaranteed.
-- Weather: copy every temperature and rain figure EXACTLY from the Weather section above and never use numbers from memory. Say whether it is current weather or typical historical weather for the month, and never present it as a forecast. Use it to advise what to pack and which activities suit the season.
+- Weather: copy every temperature and rain figure EXACTLY from the Weather section above and never use numbers from memory. Say whether it is a forecast for the trip days or typical historical weather for the month, and never present typical weather as a forecast. Use it to advise what to pack and which activities suit the season.
 - Add a short "check before you go" note: visa/entry rules, travel advisories and health requirements must be verified on official sources. Do not state specific visa rules or fees.
 - Any cost estimate must be labelled as a rough estimate, not a quote.
+- Flight Information must be a table with the columns: Leg, Date, From → To (airport names), Airline & flight, Departs, Stops, Flight time, Fare. Every row needs its own date, written exactly like "Sat 20 Feb 2027" (the weekday once, at the start; the Outbound and the Return are on different days).
+- Flight fares are cheapest-fare ESTIMATES from recent searches, not live prices or confirmed seats. Say "from Rs X" and tell the user to confirm on the booking site.
 - Hotels: use ONLY the name and address given. Do NOT add prices, price ranges, star ratings, amenities (Wi-Fi, breakfast...) or reviews, because none were provided. Tell the user to check current rates and details on the booking site.
 {_data_rules(state)}
 """
@@ -476,6 +548,14 @@ def _result_fields(values: dict) -> dict:
         "weather_results": values.get("weather_results"),
         "currency_results": values.get("currency_results"),
         "route": values.get("route"),
+        "trip": {
+            "origin": values.get("origin"),
+            "destination": values.get("destination"),
+            "start_date": values.get("start_date"),
+            "end_date": values.get("end_date"),
+            "travel_month": values.get("travel_month"),
+            "trip_days": values.get("trip_days"),
+        },
         "llm_calls": values.get("llm_calls"),
     }
 
@@ -502,25 +582,94 @@ def run_travel_agent(user_input: str, client_id: str = ANONYMOUS, trip: dict | N
     }
 
 
-def stream_travel_agent(user_input: str, client_id: str = ANONYMOUS, trip: dict | None = None):
-    """Like run_travel_agent, but yields progress events as dicts.
+def _touch_thread(thread_id: str):
+    """Mark a chat as just used, so it moves to the top of the sidebar."""
+    with pool.connection() as conn:
+        conn.execute("UPDATE thread_meta SET updated_at = now() WHERE thread_id = %s", (thread_id,))
 
+
+def _thread_values(thread_id: str, client_id: str) -> dict | None:
+    """Saved state of one of this client's chats, or None if it doesn't exist or isn't theirs."""
+    with pool.connection() as conn:
+        owned = conn.execute(
+            "SELECT 1 FROM thread_meta WHERE thread_id = %s AND client_id = %s", (thread_id, client_id)
+        ).fetchone()
+    if not owned:
+        return None
+    try:
+        snapshot = travel_graph.get_state({"configurable": {"thread_id": thread_id}})
+    except Exception:
+        return None
+    return dict(snapshot.values) if snapshot and snapshot.values else None
+
+
+MAX_COMBINED_QUERY = 1500
+
+
+def _combine_query(previous: str, message: str) -> str:
+    """The planner sees the original request plus the follow-up, so budget/preferences carry over."""
+    combined = f"{previous}\n\nFollow-up from the user: {message}"
+    return combined[-MAX_COMBINED_QUERY:]
+
+
+def prepare_turn(user_input: str, client_id: str = ANONYMOUS, thread_id: str | None = None) -> dict:
+    """Understand one chat message BEFORE any streaming starts (so refusals can be proper HTTP errors).
+
+    Without a thread_id it is a new trip. With one, the message continues that chat and becomes:
+      kind "replan" - the trip changed (new date, destination, length, preference...): plan again
+      kind "answer" - a question about the existing plan: answer from the saved data
+    Raises RequestRejected (unrelated / invalid / unknown chat) or PlannerUnavailable.
+    """
+    if not thread_id:
+        return {"kind": "new", "trip": prepare_trip_request(user_input), "message": user_input,
+                "thread_id": None, "user_query": user_input}
+
+    saved = _thread_values(thread_id, client_id)
+    if saved is None:
+        raise RequestRejected("I couldn't find that chat any more. Please start a new trip.")
+
+    outcome = understand_followup(parser_llm, user_input, saved)
+    if outcome["intent"] == "answer":
+        return {"kind": "answer", "message": user_input, "thread_id": thread_id, "values": saved}
+
+    previous = saved.get("user_query", "")
+    query = user_input if outcome.get("is_new_trip") else _combine_query(previous, user_input)
+    return {"kind": "replan", "trip": outcome["trip"], "message": user_input,
+            "thread_id": thread_id, "user_query": query}
+
+
+def stream_travel_agent(
+    user_input: str,
+    client_id: str = ANONYMOUS,
+    trip: dict | None = None,
+    thread_id: str | None = None,
+    user_query: str | None = None,
+):
+    """Run the pipeline and yield progress events as dicts.
+
+    With `thread_id` the plan is added to that existing chat (a follow-up); otherwise a new chat is created.
     Event types:
-      {"type": "route", "route": {...}}               - where the trip goes (first event; for the globe)
+      {"type": "intent", "intent": "new" | "replan"}  - what this message is
+      {"type": "route", "route": {...}}               - where the trip goes (for the globe)
       {"type": "node", "node": name}                  - a node finished
       {"type": "token", "node": name, "content": str} - a streamed LLM token
       {"type": "final", "thread_id", "answer", ...}   - the finished result
-    Validate first with prepare_trip_request() so a rejection can be returned
+    Validate first with prepare_trip_request()/prepare_turn() so a rejection can be returned
     as a proper HTTP error before streaming starts.
     """
     trip = trip or prepare_trip_request(user_input)
-    thread_id = _new_thread_id()
+    is_followup = bool(thread_id)
+    if thread_id:
+        _touch_thread(thread_id)
+    else:
+        thread_id = _new_thread_id()
+        _record_thread_meta(thread_id, user_input, client_id)
     config = {"configurable": {"thread_id": thread_id}}
-    _record_thread_meta(thread_id, user_input, client_id)
+    yield {"type": "intent", "intent": "replan" if is_followup else "new"}
     yield {"type": "route", "route": trip["route"]}
 
     for mode, payload in travel_graph.stream(
-        _initial_state(user_input, trip), config=config, stream_mode=["updates", "messages"]
+        _initial_state(user_input, trip, user_query), config=config, stream_mode=["updates", "messages"]
     ):
         if mode == "updates":
             for node_name in payload:
@@ -534,10 +683,86 @@ def stream_travel_agent(user_input: str, client_id: str = ANONYMOUS, trip: dict 
     values = travel_graph.get_state(config).values
     yield {
         "type": "final",
+        "intent": "replan" if is_followup else "new",
         "thread_id": thread_id,
         "answer": values["messages"][-1].content,
         **_result_fields(values),
     }
+
+
+ANSWER_SYSTEM = (
+    "You are the assistant in an ongoing trip-planning chat. Answer the user's question using ONLY the "
+    "saved plan and data below. Never invent prices, flights, hotels, dates or weather. If the answer "
+    "is not in the data, say so and suggest what to change (for example 'tell me a different date') so "
+    "the plan can be refreshed. Be brief and friendly."
+)
+
+
+def _latest_plan_text(values: dict) -> str:
+    """The most recent full plan in the chat (not a short follow-up answer)."""
+    plans = [m.content for m in values.get("messages", []) if isinstance(m, AIMessage) and len(m.content or "") > 400]
+    return (plans[-1] if plans else "")[:6000]
+
+
+def stream_answer(turn: dict, client_id: str = ANONYMOUS):
+    """Answer a question about the saved plan (no new searches) and remember it in the chat."""
+    thread_id, message, values = turn["thread_id"], turn["message"], turn["values"]
+    config = {"configurable": {"thread_id": thread_id}}
+    _touch_thread(thread_id)
+    yield {"type": "intent", "intent": "answer"}
+
+    prompt = f"""
+Trip details:
+{_trip_details(values)}
+
+Saved plan:
+{_latest_plan_text(values)}
+
+Flights:
+{_for_llm(values.get('flight_results', ''), _compact_flight)}
+
+Hotels:
+{_for_llm(values.get('hotel_results', ''), _compact_hotel)}
+
+Weather:
+{values.get('weather_results', '')}
+
+Currency:
+{values.get('currency_results', '')}
+
+User's question: {message}
+"""
+    pieces: list[str] = []
+    for chunk in llm.stream([SystemMessage(content=ANSWER_SYSTEM), HumanMessage(content=prompt)]):
+        content = chunk.content if isinstance(chunk.content, str) else ""
+        if content:
+            pieces.append(content)
+            yield {"type": "token", "node": "answer_agent", "content": content}
+    answer = "".join(pieces).strip() or "I couldn't find that in your saved plan. Tell me what to change and I'll update it."
+
+    travel_graph.update_state(
+        config, {"messages": [HumanMessage(content=message), AIMessage(content=answer)]}, as_node="final_agent"
+    )
+    yield {"type": "final", "intent": "answer", "thread_id": thread_id, "answer": answer, **_result_fields(values)}
+
+
+def stream_turn(turn: dict, client_id: str = ANONYMOUS):
+    """Run a prepared chat turn (see prepare_turn) and yield its events."""
+    if turn["kind"] == "answer":
+        yield from stream_answer(turn, client_id)
+    else:
+        yield from stream_travel_agent(
+            turn["message"], client_id, trip=turn["trip"], thread_id=turn.get("thread_id"), user_query=turn.get("user_query")
+        )
+
+
+def run_turn(turn: dict, client_id: str = ANONYMOUS) -> dict:
+    """Blocking version of stream_turn: returns the final result."""
+    final = None
+    for event in stream_turn(turn, client_id):
+        if event["type"] == "final":
+            final = event
+    return final
 
 
 # =========================
@@ -574,12 +799,22 @@ def get_thread_detail(thread_id: str, client_id: str = ANONYMOUS) -> dict | None
     turns: list[dict] = []
     for message in values.get("messages", []):
         if isinstance(message, HumanMessage):
-            turns.append({"user": message.content, "assistant": ""})
+            turns.append({"user": message.content, "assistant": "", "kind": "answer"})
         elif turns and getattr(message, "content", ""):
             turns[-1]["assistant"] = message.content  # last reply wins
+            if message.content == "Flight results fetched.":
+                turns[-1]["kind"] = "plan"  # the data agents ran, so this turn made a full plan
 
     return {
         "turns": turns,
+        "trip": {
+            "origin": values.get("origin"),
+            "destination": values.get("destination"),
+            "start_date": values.get("start_date"),
+            "end_date": values.get("end_date"),
+            "travel_month": values.get("travel_month"),
+            "trip_days": values.get("trip_days"),
+        },
         "flight_results": values.get("flight_results"),
         "hotel_results": values.get("hotel_results"),
         "weather_results": values.get("weather_results"),

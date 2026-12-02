@@ -1,4 +1,4 @@
-"""Current weather via WeatherAPI.com."""
+"""Weather for a trip: a real forecast for the next few days, typical (historical) weather for later dates."""
 import calendar
 import os
 from datetime import date, timedelta
@@ -17,6 +17,7 @@ load_dotenv()
 
 API_KEY = os.getenv("WEATHER_API_KEY")
 BASE_URL = "https://api.weatherapi.com/v1/current.json"
+FORECAST_URL = "https://api.weatherapi.com/v1/forecast.json"
 SEARCH_URL = "https://api.weatherapi.com/v1/search.json"
 REQUEST_TIMEOUT = 20
 
@@ -114,9 +115,9 @@ def get_weather(city: str) -> str:
 
     location, current = data["location"], data["current"]
     return f"""
-Weather Information
+Current Weather (right now, not for your trip dates)
 
-City: {location['name']}
+City: {city.strip().title()}
 Country: {location['country']}
 
 Temperature: {current['temp_c']} °C
@@ -133,13 +134,60 @@ Local Time: {location['localtime']}
 """.strip()
 
 
+def get_trip_forecast(city: str, start_date: str, trip_days: int | None = None) -> str:
+    """Day-by-day forecast for the trip days that fall inside the forecast window (today + 2 days).
+
+    Raises CustomException on a missing key, API error or network failure.
+    """
+    if not API_KEY:
+        raise CustomException("Weather API key not found. Please add WEATHER_API_KEY to your .env file.")
+    try:
+        response = requests.get(
+            FORECAST_URL,
+            params={"key": API_KEY, "q": _resolve_location(city), "days": FORECAST_DAYS, "aqi": "no", "alerts": "no"},
+            timeout=REQUEST_TIMEOUT,
+        )
+        data = response.json()
+    except requests.exceptions.RequestException as e:
+        logger.exception("Weather forecast request failed.")
+        raise CustomException("Weather forecast request failed.", e)
+    except ValueError as e:
+        raise CustomException("Weather forecast returned invalid JSON.", e)
+    if "error" in data:
+        raise CustomException(data["error"]["message"])
+
+    first = date.fromisoformat(start_date)
+    last = first + timedelta(days=(trip_days or FORECAST_DAYS) - 1)
+    rows = []
+    for item in data["forecast"]["forecastday"]:
+        day = date.fromisoformat(item["date"])
+        if first <= day <= last:
+            info = item["day"]
+            rows.append(
+                f"{day.strftime('%a')} {day.day} {day.strftime('%b %Y')}: "
+                f"{info['mintemp_c']:.0f} to {info['maxtemp_c']:.0f} °C, {info['condition']['text']}, "
+                f"rain chance {info['daily_chance_of_rain']}%"
+            )
+    if not rows:
+        raise CustomException("No forecast is available for these dates yet.")
+    covered = date.fromisoformat(data["forecast"]["forecastday"][-1]["date"])
+    note = ""
+    if last > covered:
+        note = f"\nLater days: no forecast exists this far ahead (after {covered.day} {covered.strftime('%b')}); do not guess them."
+    return (
+        "Weather Forecast for your trip dates\n\n"
+        f"Place: {city.strip().title()}\n" + "\n".join(rows) + note
+    )
+
+
 # =========================
 # Weather for a trip date / month (typical climate, never a fake forecast)
 # =========================
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"  # free, no API key
 CLIMATE_YEARS = 2          # how many past years to average
 WET_DAY_MM = 1.0           # a day with at least this much rain/snow counts as wet
-LIVE_WEATHER_DAYS = 2      # trips starting within this many days get the current weather
+LIVE_WEATHER_DAYS = 2      # trips starting within this many days get a real forecast
+FORECAST_DAYS = LIVE_WEATHER_DAYS + 1  # WeatherAPI's free plan forecasts today + 2 days
 
 
 def _last_full_years(year: int, month: int, today: date, count: int = CLIMATE_YEARS) -> list[int]:
@@ -216,11 +264,13 @@ def get_weather_for_trip(
     start_date: str | None = None,
     travel_month: str | None = None,
     today: date | None = None,
+    trip_days: int | None = None,
 ) -> str:
-    """Current weather for trips starting now, otherwise the typical weather for the trip's month.
+    """A real forecast for trips starting within LIVE_WEATHER_DAYS, otherwise the typical weather for the trip's month.
 
-    Today's weather says nothing about a trip months away, so it is only used when
-    the trip starts within LIVE_WEATHER_DAYS (or no date/month was given at all).
+    A forecast only exists a few days ahead and today's weather says nothing about a trip months
+    away, so later trips get the historical average of that month. With no date or month at all,
+    the current weather is shown (and labelled as such).
     """
     today = today or date.today()
     if start_date:
@@ -233,5 +283,10 @@ def get_weather_for_trip(
         return get_weather(city)
 
     if target <= today + timedelta(days=LIVE_WEATHER_DAYS):
+        if start_date:
+            try:
+                return get_trip_forecast(city, start_date, trip_days)
+            except CustomException:
+                logger.warning("Trip forecast unavailable; showing the current weather instead.")
         return get_weather(city)
     return get_typical_weather(city, year, month, today)

@@ -5,13 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#0b3d91">
-  <meta name="description" content="TravelMind: a multi-agent AI travel planner that checks flights, hotels, weather and exchange rates, then writes your trip plan.">
-  <title>TravelMind - Multi-Agent AI Travel Planner</title>
+  <meta name="description" content="TravelMind plans your whole trip: flights with dates and prices, hotels on the map, weather and a day-by-day itinerary.">
+  <title>TravelMind: Plan your trip in minutes</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <a class="skip-link" href="#prompt">Skip to trip planner</a>
+
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><symbol id="logo-plane" viewBox="0 0 24 24"><g transform="rotate(45 12 12)"><path fill="currentColor" stroke="none" d="M21 16v-2l-8-5V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z"/></g></symbol></svg>
 
   <div class="sky" aria-hidden="true">
     <span class="cloud cloud-1"></span><span class="cloud cloud-2"></span><span class="cloud cloud-3"></span>
@@ -20,10 +22,8 @@
   <div class="app">
     <aside class="sidebar" id="sidebar" aria-label="Chat history">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/></svg>
-        </span>
-        <span class="brand-name">Travel<span>Mind</span></span>
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#logo-plane"/></svg></span>
+        <span class="brand-name">Travel<span class="brand-accent">Mind</span></span>
       </div>
 
       <button type="button" class="btn btn-new" id="new-chat">
@@ -44,25 +44,26 @@
         <button type="button" class="icon-btn menu-btn" id="menu-btn" aria-label="Open your trips" aria-controls="sidebar" aria-expanded="false">
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
         </button>
-        <span class="topbar-brand">Travel<span>Mind</span></span>
+        <span class="topbar-brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#logo-plane"/></svg></span><span>Travel<span class="brand-accent">Mind</span></span></span>
       </header>
 
       <section class="hero" id="hero">
         <div class="hero-copy">
-          <p class="eyebrow">AI travel planner</p>
-          <h1>Where to <span class="accent">next</span>?</h1>
-          <p class="subtitle">A team of AI agents checks flights, hotels, weather and exchange rates, then writes your trip plan.</p>
+          <div class="hero-brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#logo-plane"/></svg></span><span class="brand-name">Travel<span class="brand-accent">Mind</span></span></div>
+          <h1 id="hero-title">Where to <span class="accent">next</span>?</h1>
+          <p class="eyebrow" id="hero-eyebrow">Chhutti ki ghanti baj gayi.</p>
+          <p class="subtitle" id="hero-subtitle">Bas bol do kahan jaana hai. Sasti flights, mast hotels aur poora plan, sab hum dekh lenge. Aap bas bag pack karo.</p>
 
           <form class="composer" id="plan-form" novalidate>
             <label for="prompt" class="composer-label">Describe your trip</label>
             <textarea id="prompt" name="message" rows="3" maxlength="1000" autocomplete="off"
-              placeholder="Example: 5-day trip from Delhi to Goa in March, budget ₹40,000"></textarea>
+              placeholder="Jaise: Delhi se Goa, March mein 5 din, budget ₹40,000"></textarea>
             <div class="composer-row">
               <span class="counter" id="counter" aria-hidden="true">0 / 1000</span>
-              <span class="hint">Ctrl + Enter to send</span>
+              <span class="hint">Ctrl + Enter dabao, bas</span>
               <button type="submit" class="btn btn-primary" id="submit">
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M21 3 3 10.5l6.5 2.5L12 19.5 21 3z"/></svg>
-                <span class="btn-label">Generate plan</span>
+                <span class="btn-label">Plan banao</span>
               </button>
             </div>
             <div class="chips" id="examples" aria-label="Example trips"></div>
@@ -71,14 +72,16 @@
 
         <div class="hero-globe" id="hero-globe">
           <canvas id="globe" role="img" aria-label="Interactive 3D globe. Drag to rotate. It shows your route once you plan a trip."></canvas>
-          <span class="float-chip fc-a" aria-hidden="true">✈ Live flights</span>
-          <span class="float-chip fc-b" aria-hidden="true">🏨 Hotels</span>
-          <span class="float-chip fc-c" aria-hidden="true">☀ Weather</span>
+          <span class="float-chip fc-a" aria-hidden="true">✈ Sasti flights</span>
+          <span class="float-chip fc-b" aria-hidden="true">📍 Hotels map par</span>
+          <span class="float-chip fc-c" aria-hidden="true">☀ Mausam</span>
           <p class="globe-caption" id="globe-caption">Drag to spin the globe</p>
         </div>
       </section>
 
       <section class="status" id="status" aria-live="polite" aria-atomic="false" hidden></section>
+
+      <section class="transcript" id="transcript" aria-label="Conversation" hidden></section>
 
       <section class="results" id="results" hidden aria-label="Trip results">
         <div class="results-head">
@@ -101,6 +104,18 @@
         <div class="panel" role="tabpanel" id="panel-hotels" aria-labelledby="tab-hotels" tabindex="0" hidden></div>
         <div class="panel" role="tabpanel" id="panel-weather" aria-labelledby="tab-weather" tabindex="0" hidden></div>
       </section>
+
+      <form class="chatbar" id="chat-form" hidden novalidate>
+        <div class="chat-suggest" id="chat-suggest" aria-label="Suggestions"></div>
+        <div class="chatbar-row">
+          <label for="chat-input" class="sr-only">Ask a follow-up or change your trip</label>
+          <textarea id="chat-input" rows="1" maxlength="1000" autocomplete="off"
+            placeholder="Kuch badalna hai? Jaise &quot;25 January se 6 din ka karo&quot;"></textarea>
+          <button type="submit" class="btn btn-primary btn-send" id="chat-send" aria-label="Send">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M21 3 3 10.5l6.5 2.5L12 19.5 21 3z"/></svg>
+          </button>
+        </div>
+      </form>
 
       <footer class="footer">
         <p>Plans are AI-generated from live data. Always confirm fares, availability, visas and travel advisories with official sources before booking.</p>

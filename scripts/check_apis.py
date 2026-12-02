@@ -1,12 +1,14 @@
 """One-command health check for every external service TravelMind uses.
-Run:  python check_apis.py
+Run from the repo root:  python scripts/check_apis.py
 """
 import os
 import sys
 import time
+from datetime import date, timedelta
 
 from dotenv import load_dotenv
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root, so `agent` and `tools` import
 load_dotenv()
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 os.environ.setdefault("LANGSMITH_TRACING", "false")
@@ -25,7 +27,7 @@ def check(name, fn):
 
 def groq():
     from langchain_groq import ChatGroq
-    model = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+    model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
     return ChatGroq(model=model).invoke("Reply with: ok").content
 
 
@@ -58,9 +60,10 @@ def flights():
     return f"{len(search_flights('flights from Delhi to Dubai'))} flights"
 
 
-def tavily():
-    from tools.tavily_tool import tavily_search
-    return tavily_search("best time to visit Goa")[:60]
+def fares():
+    from tools.fare_tool import month_tickets
+    month = (date.today().replace(day=1) + timedelta(days=62)).strftime("%Y-%m")
+    return f"{len(month_tickets('DEL', 'GOI', month))} days with fares in {month}"
 
 
 if __name__ == "__main__":
@@ -71,6 +74,6 @@ if __name__ == "__main__":
         check("Currency", currency),
         check("Geoapify", hotels),
         check("AviationStack", flights),
-        check("Tavily", tavily),
+        check("Travelpayouts", fares),
     ]
     sys.exit(0 if all(results) else 1)

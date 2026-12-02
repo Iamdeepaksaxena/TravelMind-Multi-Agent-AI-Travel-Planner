@@ -1,20 +1,31 @@
 # TravelMind: Multi-Agent AI Travel Planner
-TravelMind is an end-to-end multi-agent AI platform that automates travel planning. Specialised agents (built with **LangGraph**) check live flights, hotels, weather and exchange rates in parallel, then a planner agent (an LLM served by **Groq**) writes a complete trip plan. The backend is **FastAPI** with **PostgreSQL** for saved trips, and the web UI is plain **HTML, CSS and JavaScript** with an interactive **3D globe** that draws your flight route. It is ready to deploy on **Vercel**.
+TravelMind is an end-to-end multi-agent AI platform that automates travel planning. Specialised agents (built with **LangGraph**) check flights and fares, hotels, weather and exchange rates in parallel, then a planner agent (an LLM served by **Groq**) writes a complete trip plan. You can keep chatting in the same thread to change the date, the budget or the length of the trip. The backend is **FastAPI** with **PostgreSQL** for saved trips, and the web UI is plain **HTML, CSS and JavaScript** with an interactive **3D globe** that draws your flight route. It is ready to deploy on **Vercel**.
 
 ## System Architecture
+
 ![System Architecture](assets/System_architecture.png)
 ## 🎥 Demo Video
-<a href="assets/Video.mp4">
-    <img src="assets/Image1.png" width="900">
+<a href="assets/Video1.mp4">
+    <img src="assets/HomePage.png" width="900">
 </a>
+
+## 📸 Screenshots
+| Trip summary | Flights |
+|---|---|
+| <img src="assets/TripSummary.png" width="450"> | <img src="assets/FlightDetails.png" width="450"> |
+
+| Hotels | Weather |
+|---|---|
+| <img src="assets/HotelDetails.png" width="450"> | <img src="assets/WeatherDetails.png" width="450"> |
 
 ## ✨ Features
 - 🌍 **3D globe UI:** drag to spin it; when you plan a trip it flies to your route and animates a flight arc from origin to destination.
 - 🤖 **Parallel multi-agent pipeline:** flights, hotels, weather and currency agents run at the same time, then one planner writes the final answer (streamed live).
-- 🎫 **Boarding-pass flight cards**, hotel cards, weather tiles and an exchange-rate card.
+- 💬 **Chat-style follow-ups:** after a plan, ask for another date, a cheaper stay or one more day in the same conversation; questions are answered from the saved plan.
+- 🎫 **Boarding-pass flight cards** (outbound and return, with the other flights of the same day), hotel cards with **Map** and **Website** buttons, weather tiles and an exchange-rate card.
 - 💬 **Private trip history:** every browser gets its own saved trips; nobody sees anyone else's.
 - 🛡️ **Honest by design:** it refuses what it cannot do instead of inventing an answer (see below).
-- 🧪 **Tested:** 281 offline unit tests, an API health-check script and a live evaluation script.
+- 🧪 **Tested:** 368 offline unit tests, an API health-check script and a live evaluation script.
 
 ## 🛡️ Safeguards (no made-up answers)
 | Situation | What TravelMind does |
@@ -23,23 +34,16 @@ TravelMind is an end-to-end multi-agent AI platform that automates travel planni
 | Not a trip request, a fictional place (Atlantis, Narnia), same origin and destination | Refuses before using any API |
 | You give only a **month** ("January 2027") | Never invents a day; plans for the month and links to month-wide fare search |
 | Exact date that is today or tomorrow | Shows real live flights |
-| Any later date, a month, or no date | Does **not** show today's flights as if they matched; shows a note and real Google Flights / Skyscanner links for your date |
+| Any later date or a month | Does **not** show today's flights as if they matched. Shows an **outbound and a return flight** (return = trip length later) with airline, flight number, departure time, stops, duration and fare, chosen for your date or, for a month, the cheapest outbound + return together (suggested date). No data for your date: the nearest day with a flight. No data at all: a note with real Google Flights / Skyscanner links |
 | Weather for a future trip | Shows the **typical** weather of that month (average of past years, never a fake forecast) |
 | Hotels | Shows only the name and address returned by the API; no invented prices or amenities |
 | LLM or API temporarily down | Says the planner is unavailable (HTTP 503) instead of guessing |
 
 ## 🧠 How it works
-```text
-Browser (public/)  ──►  FastAPI (backend/fastapi.py)
-                            │
-                  1. understand + validate the request (rules + LLM)
-                            │
-          2. in parallel:  flight_agent │ hotel_agent │ weather_agent │ currency_agent
-                            │
-                  3. final_agent (LLM) writes the plan, streamed back as it is generated
-                            │
-                  4. PostgreSQL stores the trip (per browser) for the history sidebar
-```
+1. **Understand and validate.** Rules plus one LLM call turn the message into a trip (origin, destination, dates or month, trip length, budget). Past dates, fictional places and non-trip messages are refused here, before any API is used.
+2. **Four agents run in parallel** (LangGraph): `flight_agent`, `hotel_agent`, `weather_agent` and `currency_agent`. They call APIs directly; no LLM is involved in fetching data.
+3. **`final_agent`** (LLM) writes the plan from the fetched data only, streamed to the browser token by token.
+4. **PostgreSQL** keeps the LangGraph checkpoints and a per-browser trip history, which is what makes follow-up chat possible.
 
 | Layer | Technology |
 |---|---|
@@ -47,7 +51,7 @@ Browser (public/)  ──►  FastAPI (backend/fastapi.py)
 | LLM | Groq (`openai/gpt-oss-120b`, falls back to `gpt-oss-20b` when rate-limited) |
 | Backend | FastAPI, Uvicorn |
 | Database | PostgreSQL (LangGraph checkpoints + trip history) |
-| Live data | AviationStack (flights), Geoapify (hotels, geocoding), WeatherAPI (current weather), Open-Meteo (typical monthly weather), open.er-api.com (currency) |
+| Live data | AviationStack (live flights, today and tomorrow), Travelpayouts (day-by-day fares), Geoapify (hotels, geocoding), WeatherAPI (current weather), Open-Meteo (typical monthly weather), open.er-api.com (currency) |
 | Frontend | HTML, CSS, vanilla JavaScript, canvas 3D globe (no frameworks) |
 | Hosting | Vercel (static UI + Python serverless function) |
 | CI/CD (optional) | Jenkins + SonarQube (see below) |
@@ -59,19 +63,18 @@ TravelMind-Multi-Agent-AI-Travel-Planner/
 │
 ├── agent/
 │   ├── __init__.py
-│   ├── agent.py              # LangGraph pipeline, LLM setup, saved trips
-│   └── validation.py         # request understanding and refusal rules
+│   ├── agent.py              # LangGraph pipeline, LLM setup, saved trips, follow-up chat
+│   └── validation.py         # request understanding, follow-up merging, refusal rules
 │
 ├── api/
 │   └── index.py              # Vercel serverless entrypoint
 │
-├── assets/
-│   ├── Image1.png
-│   ├── Image2.png
-│   ├── Jenkins.png
-│   ├── LangSmith.png
-│   ├── SonarQube.png
-│   └── Video.mp4
+├── assets/                   # screenshots, diagrams and the demo video
+│   ├── System_architecture.png
+│   ├── Request_flow.png      # request flow diagram (not shown in the README)
+│   ├── HomePage.png, TripSummary.png, FlightDetails.png, HotelDetails.png, WeatherDetails.png
+│   ├── Jenkins.png, LangSmith.png, SonarQube.png
+│   └── Video1.mp4
 │
 ├── backend/
 │   └── fastapi.py            # FastAPI app (API + serves public/ locally)
@@ -82,7 +85,7 @@ TravelMind-Multi-Agent-AI-Travel-Planner/
 │   └── logger.py
 │
 ├── custom_jenkins/
-│   └── Dockerfile
+│   └── Dockerfile            # Jenkins image (with Docker)
 │
 ├── logs/
 │
@@ -96,6 +99,9 @@ TravelMind-Multi-Agent-AI-Travel-Planner/
 │   └── favicon.svg
 │
 ├── scripts/
+│   ├── deploy_ec2.sh         # runs on the EC2 server (called by Jenkins)
+│   ├── check_apis.py         # one-command health check of every external API
+│   ├── evaluate.py           # live end-to-end evaluation (resumable, token-budgeted)
 │   └── make_land_mask.py     # regenerates public/globe-data.js
 │
 ├── tests/                    # pytest suite (offline, no API keys needed)
@@ -103,15 +109,14 @@ TravelMind-Multi-Agent-AI-Travel-Planner/
 ├── tools/
 │   ├── __init__.py
 │   ├── currency_tool.py
-│   ├── flight_tool.py
+│   ├── fare_tool.py          # day-by-day fares (Travelpayouts)
+│   ├── flight_tool.py        # live flights (AviationStack), airports, search links
 │   ├── maps_tool.py
-│   ├── tavily_tool.py
 │   └── weather_tool.py
 │
 ├── .env                      # your secrets (never commit this)
 ├── .gitignore
-├── check_apis.py             # one-command health check of every external API
-├── evaluate.py               # live end-to-end evaluation (resumable, token-budgeted)
+├── Dockerfile                # the app image (used by the EC2 deploy)
 ├── Jenkinsfile
 ├── LICENSE
 ├── pytest.ini
@@ -154,8 +159,8 @@ GROQ_API_KEY=...             # https://console.groq.com
 DATABASE_URL=postgresql://user:password@host:5432/dbname   # PostgreSQL (saved trips)
 WEATHER_API_KEY=...          # https://www.weatherapi.com
 GEOAPIFY_API_KEY=...         # https://www.geoapify.com
-AVIATIONSTACK_API_KEY=...    # https://aviationstack.com
-TAVILY_API_KEY=...           # optional, https://tavily.com
+AVIATIONSTACK_API_KEY=...    # https://aviationstack.com (live flights for today/tomorrow)
+TRAVELPAYOUTS_TOKEN=...      # https://travelpayouts.com (free; day-by-day fares for future dates)
 DEFAULT_ORIGIN_IATA=DEL      # optional, departure airport when none is given
 GROQ_MODEL=openai/gpt-oss-120b            # optional (default shown)
 GROQ_FALLBACK_MODEL=openai/gpt-oss-20b    # optional (used when the main model is rate-limited)
@@ -164,7 +169,7 @@ LANGSMITH_TRACING=false      # optional; set true only with a valid LangSmith ke
 
 ### 5. Check That Every API Works
 ```bash
-python check_apis.py
+python scripts/check_apis.py
 ```
 
 ### 6. Run the Application
@@ -187,7 +192,7 @@ python -m pytest
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/api/travel` | Plan a trip; returns the finished plan as JSON. Body: `{"message": "..."}` |
-| `POST` | `/api/travel/stream` | Same, streamed as newline-delimited JSON events (`route`, `node`, `token`, `final`, `error`) |
+| `POST` | `/api/travel/stream` | Same, streamed as newline-delimited JSON events (`intent`, `route`, `node`, `token`, `final`, `error`). Body: `{"message": "...", "thread_id": "..."}`; send the `thread_id` of an earlier plan to continue that chat |
 | `GET` | `/api/threads` | The current browser's saved trips |
 | `GET` | `/api/threads/{id}` | One saved trip (only if it belongs to this browser) |
 | `GET` | `/api/health` | Health check |
@@ -195,9 +200,9 @@ python -m pytest
 The browser sends an anonymous `X-Client-Id` header (generated once and kept in `localStorage`) so each browser only sees its own trips. Errors always look like `{"success": false, "error": "..."}`: `400` means the request can't be planned (the message says why), `503` means the planner is temporarily unavailable.
 
 ## 🧪 Testing and evaluation
-- `python -m pytest` runs 281 offline unit tests (date rules, request validation, routing, weather, currency, flight notes, parsers) in about a second.
-- `python check_apis.py` calls every external service once and reports which ones work.
-- `python evaluate.py` runs 98 real queries (78 trip requests in many phrasings and 20 requests that must be refused) through the live system and writes `eval_results.json`. It counts LLM tokens and **stops before Groq's daily limit**; run it again later and it resumes where it stopped.
+- `python -m pytest` runs 368 offline unit tests (date rules, request validation, follow-ups, routing, fares, weather, currency, hotels) in a couple of seconds.
+- `python scripts/check_apis.py` calls every external service once and reports which ones work.
+- `python scripts/evaluate.py` runs 98 real queries (78 trip requests in many phrasings and 20 requests that must be refused) through the live system and writes `eval_results.json`. It counts LLM tokens and **stops before Groq's daily limit**; run it again later and it resumes where it stopped.
 
 Last full run on the author's own test set: **77 of 78 trip requests produced a complete plan (98.7%)** and **19 of 20 invalid requests were correctly refused (95%)**. The two misses were bugs found by this run and fixed afterwards. "Complete" means no error and all six plan sections present; it does not grade the quality of the writing.
 
@@ -216,7 +221,8 @@ function (`api/index.py`), so one Vercel project hosts everything.
    | `WEATHER_API_KEY` | yes |
    | `GEOAPIFY_API_KEY` | yes |
    | `AVIATIONSTACK_API_KEY` | yes |
-   | `TAVILY_API_KEY`, `DEFAULT_ORIGIN_IATA`, `GROQ_MODEL`, `GROQ_FALLBACK_MODEL` | optional |
+   | `TRAVELPAYOUTS_TOKEN` | recommended (day-by-day fares for future dates) |
+   | `DEFAULT_ORIGIN_IATA`, `GROQ_MODEL`, `GROQ_FALLBACK_MODEL` | optional |
    | `LANGSMITH_TRACING=false` | recommended |
 
 3. Deploy, then open `https://<your-app>.vercel.app/api/health` (it should return `{"status":"ok"...}`) and try a trip.
@@ -519,3 +525,54 @@ docker network connect dind-network sonarqube-dind
 Go to **SonarQube** and see the code quality report generated for your project.
 ---
 
+
+# 🚀 Step 4 : Tests and Deployment from Jenkins (Vercel and AWS EC2)
+The `Jenkinsfile` has the stages **Clone → Run Tests → SonarQube → Deploy**. Out of the box it only clones, tests and scans, so it runs without any hosting account. Deploying is opt-in: after adding the credentials below, run the job with **Build with Parameters** and tick `DEPLOY_VERCEL`. The EC2 stage is commented out in the `Jenkinsfile` (remove the leading `//` in the `parameters` block and in the `AWS EC2` stage once the server exists). A failing test turns the *Run Tests* stage yellow (unstable) and the pipeline continues.
+
+### 1. Run Tests stage
+Nothing to set up. The tests are offline and run with `pytest` inside the Jenkins container (the Python you installed in Step 1, point 9). A failing test stops the pipeline before anything is deployed.
+
+### 2. Deploy to Vercel
+1. In **Vercel**: Project → Settings → Git → **Deploy Hooks**. Create a hook for the `main` branch and copy its URL.
+2. In **Jenkins**: Manage Jenkins → Credentials → add two **Secret text** credentials:
+   - `vercel-deploy-hook` = the hook URL
+   - `vercel-app-url` = `https://<your-app>.vercel.app`
+3. The stage calls the hook, then checks `/api/health` of the live site until it answers (up to 3 minutes).
+
+> Vercel also deploys by itself on every push when the repo is imported from GitHub. To deploy only through Jenkins, set Vercel → Settings → Git → **Ignored Build Step** to `exit 0`.
+
+### 3. Deploy to AWS EC2
+The app runs as one Docker container (`Dockerfile`) on a small EC2 server. Jenkins connects over SSH and runs `scripts/deploy_ec2.sh`, which pulls the latest code, rebuilds the image, replaces the container and waits for `/api/health`.
+
+**Create the server (AWS console, once):**
+1. EC2 → **Launch instance**: Ubuntu Server **24.04 LTS**, a **Free tier eligible** type (`t3.micro` / `t2.micro`), a new **key pair** (`.pem`, keep it safe), and a **20 GiB** disk.
+2. Security group inbound rules (both IPv4): **SSH, port 22** (source: **My IP**, or `0.0.0.0/0` if your IP changes often; login is key-only) and **HTTP, port 80** (`0.0.0.0/0`).
+3. EC2 → **Elastic IPs** → Allocate → **Associate** it with the instance, so the address does not change after a restart.
+
+**Prepare the server (SSH in, once):**
+```bash
+ssh -i travelmind-key.pem ubuntu@<elastic-ip>
+sudo apt update && sudo apt install -y docker.io git curl
+sudo usermod -aG docker ubuntu
+# 1 GB of RAM: add swap so `docker build` does not run out of memory
+sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+exit
+```
+Copy your API keys to the server (from your computer) and lock the file. This is the only place the keys live on the server, they are never committed:
+```bash
+scp -i travelmind-key.pem .env ubuntu@<elastic-ip>:~/travelmind.env
+ssh -i travelmind-key.pem ubuntu@<elastic-ip> "chmod 600 ~/travelmind.env"
+```
+
+**Connect Jenkins:**
+1. Install the **SSH Agent** plugin.
+2. Add two credentials: `ec2-ssh-key` (**SSH Username with private key**, username `ubuntu`, paste the whole `.pem`) and `ec2-host` (**Secret text**, `ubuntu@<elastic-ip>`).
+3. Uncomment the EC2 parameter and stage in the `Jenkinsfile`, then run the job with **Build with Parameters** and tick `DEPLOY_EC2`.
+4. Open `http://<elastic-ip>/api/health`. It should return `{"status":"ok"...}`.
+
+**Trigger on every push:** a Jenkins running inside WSL cannot be reached by a GitHub webhook, so in the job set **Build Triggers → Poll SCM** to `H/5 * * * *`.
+
+### 4. Clean up (avoid AWS charges)
+When you are done with the demo: EC2 → **Terminate** the instance, then **Elastic IPs → Release** the address (an Elastic IP that is not attached to a running instance is billed). Put a small **Budget alert** in AWS Billing.

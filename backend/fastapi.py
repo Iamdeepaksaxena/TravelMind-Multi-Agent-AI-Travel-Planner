@@ -21,9 +21,9 @@ from agent.agent import (
     close_pool,
     get_thread_detail,
     list_threads,
-    prepare_trip_request,
-    run_travel_agent,
-    stream_travel_agent,
+    prepare_turn,
+    run_turn,
+    stream_turn,
 )
 from common.logger import get_logger
 
@@ -50,6 +50,7 @@ app = FastAPI(
 
 class TravelRequest(BaseModel):
     message: str
+    thread_id: str | None = None  # set to continue an existing chat (change the trip or ask about it)
 
 
 class TravelResponse(BaseModel):
@@ -61,6 +62,7 @@ class TravelResponse(BaseModel):
     weather_results: str | None = None
     currency_results: str | None = None
     route: dict | None = None
+    intent: str | None = None
     llm_calls: int = 0
 
 
@@ -81,14 +83,14 @@ def _client_id(header_value: str | None) -> str:
     return ANONYMOUS
 
 
-async def _validate(message: str) -> tuple[dict | None, JSONResponse | None]:
-    """Understand and sanity-check a request before spending any API calls on it.
+async def _validate(message: str, client_id: str, thread_id: str | None) -> tuple[dict | None, JSONResponse | None]:
+    """Understand and sanity-check a chat message before spending any API calls on it.
 
-    Returns (trip, None) when it can be planned, or (None, error response) when
-    it must be refused (past date, not a trip, unknown place, ...).
+    Returns (turn, None) when it can be handled (new trip, change, or question), or
+    (None, error response) when it must be refused (past date, not a trip, unknown chat, ...).
     """
     try:
-        return await run_in_threadpool(prepare_trip_request, message), None
+        return await run_in_threadpool(prepare_turn, message, client_id, thread_id), None
     except RequestRejected as rejection:
         return None, _error(status.HTTP_400_BAD_REQUEST, str(rejection))
     except Exception:
@@ -109,17 +111,13 @@ async def _validate(message: str) -> tuple[dict | None, JSONResponse | None]:
 )
 async def travel_planner(request_data: TravelRequest, x_client_id: str | None = Header(default=None)):
     """Run the full agent and return the finished plan as JSON."""
-    trip, rejection = await _validate(request_data.message)
+    client_id = _client_id(x_client_id)
+    turn, rejection = await _validate(request_data.message, client_id, request_data.thread_id)
     if rejection:
         return rejection
 
     try:
-        result = await run_in_threadpool(
-            run_travel_agent,
-            user_input=request_data.message.strip(),
-            client_id=_client_id(x_client_id),
-            trip=trip,
-        )
+        result = await run_in_threadpool(run_turn, turn, client_id)
     except Exception:
         logger.exception("Agent execution failed.")
         return _error(status.HTTP_500_INTERNAL_SERVER_ERROR, "Something went wrong while planning your trip. Please try again.")
@@ -133,6 +131,7 @@ async def travel_planner(request_data: TravelRequest, x_client_id: str | None = 
         "weather_results": result.get("weather_results"),
         "currency_results": result.get("currency_results"),
         "route": result.get("route"),
+        "intent": result.get("intent"),
         "llm_calls": result.get("llm_calls", 0),
     }
 
@@ -140,19 +139,14 @@ async def travel_planner(request_data: TravelRequest, x_client_id: str | None = 
 @app.post("/api/travel/stream")
 async def travel_planner_stream(request_data: TravelRequest, x_client_id: str | None = Header(default=None)):
     """Run the agent and stream progress/token events as newline-delimited JSON."""
-    trip, rejection = await _validate(request_data.message)
+    client_id = _client_id(x_client_id)
+    turn, rejection = await _validate(request_data.message, client_id, request_data.thread_id)
     if rejection:
         return rejection
 
-    client_id = _client_id(x_client_id)
-
     def event_generator():
         try:
-            for event in stream_travel_agent(
-                user_input=request_data.message.strip(),
-                client_id=client_id,
-                trip=trip,
-            ):
+            for event in stream_turn(turn, client_id):
                 yield json.dumps(event) + "\n"
         except Exception:
             logger.exception("Streaming agent execution failed.")
