@@ -4,6 +4,7 @@
 
   var ENTRY_MARKER = '@@@ENTRY@@@';
   var NO_FLIGHTS_PREFIX = 'No live flight data available';
+  var NOTE_PREFIX = 'NOTE:';
   var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   var HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
@@ -54,9 +55,19 @@
 
   /** One flight block -> {note} for "no flights" messages, else a structured flight. */
   function parseFlight(entry) {
+    if (String(entry).indexOf(NOTE_PREFIX) === 0) return { note: String(entry).slice(NOTE_PREFIX.length).trim() };
     if (String(entry).indexOf(NO_FLIGHTS_PREFIX) === 0) return { note: String(entry) };
     var p = parseKeyValues(entry);
     var top = p.top || {};
+    if (top.Kind === 'leg') {
+      return {
+        note: null,
+        leg: {
+          label: top.Leg, date: top.Date, from: top.From, to: top.To, airline: top.Airline, flight: top.Flight,
+          departs: top.Departs, stops: Number(top.Stops), duration: Number(top.Duration), fare: Number(top.Fare)
+        }
+      };
+    }
     var dep = p.Departure || {};
     var arr = p.Arrival || {};
     return {
@@ -78,12 +89,18 @@
   /** One hotel block ("1. Name / Address: ... / Categories: ...") -> {name, address, tags}. */
   function parseHotel(entry) {
     var lines = String(entry).split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
-    if (!lines.length) return { name: 'Hotel', address: '', tags: [] };
-    var hotel = { name: lines[0].replace(/^\d+\.\s*/, ''), address: '', tags: [] };
+    if (!lines.length) return { name: 'Hotel', address: '', tags: [], location: null, website: null };
+    var hotel = { name: lines[0].replace(/^\d+\.\s*/, ''), address: '', tags: [], location: null, website: null };
     lines.slice(1).forEach(function (line) {
       var lower = line.toLowerCase();
       if (lower.indexOf('address:') === 0) {
         hotel.address = line.slice(line.indexOf(':') + 1).trim();
+      } else if (lower.indexOf('location:') === 0) {
+        var coords = line.slice(line.indexOf(':') + 1).split(',').map(Number);
+        if (coords.length === 2 && isFinite(coords[0]) && isFinite(coords[1])) hotel.location = { lat: coords[0], lon: coords[1] };
+      } else if (lower.indexOf('website:') === 0) {
+        var url = line.slice(line.indexOf(':') + 1).trim();
+        if (/^https?:\/\//i.test(url)) hotel.website = url;   // never link anything but http(s)
       } else if (lower.indexOf('categories:') === 0) {
         hotel.tags = line.slice(line.indexOf(':') + 1).split(',').map(function (t) { return t.trim(); })
           .filter(function (t) { return t && t !== 'accommodation' && t !== 'accommodation.hotel'; });
@@ -110,6 +127,25 @@
     return m ? { amount: m[1], from: m[2], converted: m[3], to: m[4], rate: m[5] } : null;
   }
 
+  /** "2027-02-04" -> {weekday: "Thu", day: "04", month: "Feb 2027"} (no timezone shifts). */
+  function splitDate(iso) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+    if (!m) return { weekday: '', day: String(iso || '-'), month: '' };
+    var weekday = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay()];
+    return { weekday: weekday, day: m[3], month: MONTHS[+m[2] - 1] + ' ' + m[1] };
+  }
+
+  /** 12345 -> "₹12,345" (Indian digit grouping). */
+  function formatRupees(amount) {
+    return '₹' + Number(amount).toLocaleString('en-IN');
+  }
+
+  /** 375 -> "6h 15m". */
+  function formatMinutes(minutes) {
+    if (!minutes || minutes < 0) return '';
+    return Math.floor(minutes / 60) + 'h ' + String(minutes % 60).padStart(2, '0') + 'm';
+  }
+
   /** 18.4 -> "18s", 75 -> "1m 15s". */
   function formatSeconds(seconds) {
     var s = Math.max(0, Math.round(seconds));
@@ -127,7 +163,10 @@
     parseHotel: parseHotel,
     parseWeather: parseWeather,
     parseCurrency: parseCurrency,
-    formatSeconds: formatSeconds
+    formatSeconds: formatSeconds,
+    splitDate: splitDate,
+    formatRupees: formatRupees,
+    formatMinutes: formatMinutes
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

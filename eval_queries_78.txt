@@ -1,0 +1,81 @@
+TravelMind - 78 test queries (valid trip requests)
+Result: 77 of 78 complete plans = 98.7% success
+
+ 1. I want to fly from Delhi to Goa on 20 December 2026 and stay 4 nights, budget 35000 rupees
+ 2. Plan a New Year's Eve trip to Dubai, leaving 28 Dec 2026 and returning 2 Jan 2027
+ 3. Mumbai to Singapore on 10 January 2027, 5 days, mid-range hotels
+ 4. Family holiday in Kerala from 15/01/2027 to 22/01/2027, we are 4 adults from Pune
+ 5. Leaving 2027-02-14 for Paris from Delhi, 6 nights, Valentine's trip
+ 6. Kolkata to Darjeeling, depart 5 March 2027, return 9 March 2027
+ 7. Bangalore to Hampi on 12 February 2027 for a long weekend
+ 8. Plan Holi in Mathura and Vrindavan, March 2027, from Delhi
+ 9. Trip to Sydney leaving January 25, 2027, 10 days, from Chennai
+10. Flying Hyderabad to Phuket on 3 April 2027, 5 nights, under 60000 rupees
+11. Ahmedabad to Udaipur on 8 Jan 2027, returning 11 Jan 2027
+12. Leave Lucknow for Rishikesh on 20 February 2027 for a yoga retreat, 6 days
+13. Best way to spend 5 days in Japan in April 2027 for cherry blossom season, flying from Mumbai
+14. Honeymoon in Bali next March, 7 nights, mid-range budget, from Bangalore
+15. Summer vacation in June 2027: 10 days in Europe starting from Paris, from Delhi
+16. Diwali trip to Jaipur in November 2027 for a family of 4
+17. Adventure trip to Leh Ladakh in July 2027 from Chandigarh, 8 days
+18. Student budget trip to Istanbul in October 2027 from Delhi, 6 days, under 70000
+19. Plan a beach holiday in Phuket for 5 days in January 2027 from Hyderabad
+20. Cape Town safari plus wine tour, 9 days from Delhi, May 2027
+21. Trip from Pune to Kerala backwaters in monsoon 2027, 4 days
+22. Plan a girls trip to Maldives, 4 nights, from Delhi, Feb 2027
+23. Mujhe Manali jana hai 5 din ke liye Delhi se, budget 20000
+24. Bhai Goa ka plan bana de, 4 din, Mumbai se, January 2027 mein
+25. Hum log Shimla jaana chahte hain family ke saath, Chandigarh se, March 2027
+26. Kashmir ghumne jana hai, Delhi se, 6 din, April 2027
+27. Mere parents ko Vaishno Devi le jana hai Jammu se, 3 din, February 2027
+28. Ek romantic trip chahiye Udaipur ka, Jaipur se, 2 raat
+29. Ooty jaana hai Coimbatore se, weekend trip, January 2027   [FAILED]
+30. Dubai trip kitne mein hoga? 4 din, Delhi se, February 2027
+31. DEL to BKK 3 days cheap
+32. BOM to DXB 4 days Feb 2027
+33. BLR to SIN long weekend March 2027
+34. Tokyo
+35. Weekend trip to Shimla
+36. Bali, 7 days
+37. Trip to Rome
+38. Amritsar
+39. What should I do in Singapore for a long weekend? I'm coming from Chennai.
+40. Where can I go for 3 days from Bangalore in January 2027? Thinking Coorg.
+41. Is Munnar a good choice for 4 days in February 2027? Plan it from Kochi.
+42. Can you plan a trip to Vietnam for 12 days in March 2027 under 90k INR?
+43. I'd love to see the northern lights, plan Iceland from Mumbai in February 2027
+44. Help me plan a quick getaway to Jaisalmer from Jodhpur, 3 days, December 2026 end
+45. Romantic anniversary getaway in Udaipur from Ahmedabad, 3 nights, luxury hotels
+46. Pilgrimage trip to Varanasi and Ayodhya for elderly parents, 5 days from Lucknow
+47. Business trip to London from Mumbai, 3 days, near the city centre
+48. Solo backpacking trip across Vietnam, 12 days, under 90k INR
+49. Wheelchair accessible trip to Singapore from Delhi for 4 days in 2027
+50. Vegetarian food friendly trip to Amsterdam from Mumbai, 5 days, April 2027
+51. Trip with a toddler to Pondicherry from Chennai, 3 days, relaxed pace
+52. Birthday trip to Las Vegas from Delhi, 6 days, May 2027
+53. Corporate offsite for 20 people in Goa from Pune, 3 days, February 2027
+54. Trekking trip to Kedarnath from Dehradun, 5 days, May 2027
+55. Wildlife trip to Ranthambore from Jaipur, 2 nights, January 2027
+56. Wedding anniversary in Santorini from Mumbai, 5 nights, June 2027
+57. Golden Triangle: Delhi, Agra and Jaipur in 5 days, from Mumbai
+58. Tour of Rajasthan from Delhi, 8 days, January 2027
+59. North East India trip from Kolkata: Guwahati and Shillong, 6 days, March 2027
+60. Kerala and Tamil Nadu temple trip from Bangalore, 7 days, February 2027
+61. Thailand: Bangkok then Phuket, 8 days from Hyderabad, March 2027
+62. Italy: Rome and Florence, 9 days from Delhi, September 2027
+63. Andaman islands from Chennai, 6 days, December 2026 end
+64. Himachal circuit: Shimla and Manali from Delhi, 7 days, June 2027
+65. Sydney trip with kids in the December 2027 school holidays from Delhi
+66. New York in the fall, 1 week, from Mumbai
+67. Toronto to see family, from Delhi, 2 weeks, August 2027
+68. Safari in Nairobi from Mumbai, 6 days, July 2027
+69. Cairo and the pyramids from Delhi, 5 days, November 2027
+70. Buenos Aires from Mumbai, 8 days, March 2027
+71. Mauritius honeymoon from Bangalore, 6 nights, November 2027
+72. Seoul trip from Delhi in April 2027, 5 days, shopping and food
+73. Muscat and Oman road trip from Mumbai, 5 days, February 2027
+74. Cheap flights from Bangalore to Dubai then a 3 day city plan
+75. Plan a 3-day trip from Delhi to Dubai leaving 2 December 2026
+76. I'm flying from Mumbai to Goa tomorrow for 3 days, plan it
+77. Last-minute Delhi to Jaipur trip starting 2 December 2026, 2 days
+78. Tomorrow morning I leave Bangalore for Chennai, plan a 2 day visit

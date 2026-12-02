@@ -1,6 +1,6 @@
 """End-to-end evaluation of the real agent (live APIs + LLM) that respects Groq's token limit.
 
-Run:    python evaluate.py
+Run:    python scripts/evaluate.py   (from the repo root)
 Env:    EVAL_TOKEN_BUDGET   max tokens to spend in one run (default 170000; Groq free tier = 200000/day/model)
         EVAL_RESET=1        ignore saved progress and start over
 
@@ -22,6 +22,7 @@ import os
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root
 os.environ.setdefault("LANGSMITH_TRACING", "false")
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 

@@ -1,5 +1,5 @@
-/* TravelMind web UI: talks to the FastAPI backend (same origin), renders trip plans
-   and drives the 3D globe. */
+/* TravelMind web UI: a trip-planning chat. Talks to the FastAPI backend (same origin),
+   renders plans, keeps the conversation going, and drives the 3D globe. */
 (function () {
   'use strict';
 
@@ -8,12 +8,12 @@
 
   // ---------- constants ----------
   var STEPS = [
-    { id: 'understand', label: 'Understanding your request' },
-    { id: 'flights', label: 'Checking flights', node: 'flight_agent' },
-    { id: 'hotels', label: 'Finding hotels', node: 'hotel_agent' },
-    { id: 'weather', label: 'Looking up weather', node: 'weather_agent' },
-    { id: 'currency', label: 'Getting exchange rate', node: 'currency_agent' },
-    { id: 'plan', label: 'Writing your plan', node: 'final_agent' }
+    { id: 'understand', label: 'Samajh rahe hain aapka plan' },
+    { id: 'flights', label: 'Sasti flights dhoondh rahe hain', node: 'flight_agent' },
+    { id: 'hotels', label: 'Mast hotels chun rahe hain', node: 'hotel_agent' },
+    { id: 'weather', label: 'Mausam ka haal pooch rahe hain', node: 'weather_agent' },
+    { id: 'currency', label: 'Paise ka hisaab laga rahe hain', node: 'currency_agent' },
+    { id: 'plan', label: 'Aapka plan likh rahe hain', node: 'final_agent' }
   ];
   var DATA_STEPS = ['flights', 'hotels', 'weather', 'currency'];
   var TABS = ['plan', 'flights', 'hotels', 'weather'];
@@ -27,6 +27,23 @@
   var REDUCED_MOTION = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   var CAN_HOVER = window.matchMedia && window.matchMedia('(hover: hover)').matches;
   var DEFAULT_CAPTION = 'Drag to spin the globe';
+  var HERO_DEFAULT = {
+    eyebrow: 'Chhutti ki ghanti baj gayi.',
+    title: 'Where to <span class="accent">next</span>?',
+    subtitle: 'Bas bol do kahan jaana hai. Sasti flights, mast hotels aur poora plan, sab hum dekh lenge. Aap bas bag pack karo.'
+  };
+
+  // Cheeky, couple- and friend-friendly lines that rotate on the home page.
+  var HERO_LINES = [
+    ['Ghar pe baithe-baithe bore ho gaye?', 'Bore ho rahe ho to trip plan kijiye. Goa ki hawa aur sasti flights bula rahi hain.'],
+    ['Aaj raat ka plan? Ek hotel, ek balcony, aur sirf hum do.', 'Bas jagah batao, flights aur romantic stays hum dhoondh lenge.'],
+    ['Usse bolo bag pack kare. Surprise hum denge.', 'Ek date, ek flight, ek unforgettable weekend. Plan abhi banta hai.'],
+    ['Netflix and chill purana ho gaya.', 'Ab beach and chill try karo. Do tickets, ek sunset, aur zero tension.'],
+    ['Single ho ya taken, chhutti toh banti hai.', 'Kisi ke saath jao ya kisi se wahin mil jao. Trip ka plan hum bana dete hain.'],
+    ['Thoda door chalo, thoda kareeb aao.', 'Honeymoon ya anniversary, sundar jagah aur budget wali flights, dono ready hain.'],
+    ['Phone mein chat bahut ho gayi.', 'Ab saath mein ghoomo. Bas bata do kab aur kahan, baaki romance hum sambhal lenge.'],
+    ['Dil bhi bore ho raha hai kya?', 'Chalo kahin door, jahan sirf aap ho, woh ho aur khoobsurat nazare.']
+  ];
 
   // ---------- DOM ----------
   var $ = function (selector) { return document.querySelector(selector); };
@@ -36,6 +53,9 @@
     newChat: $('#new-chat'), menuBtn: $('#menu-btn'), scrim: $('#scrim'), sidebar: $('#sidebar'),
     yourRequest: $('#your-request'), meta: $('#meta'), copyPlan: $('#copy-plan'),
     hero: $('#hero'), globe: $('#globe'), caption: $('#globe-caption'),
+    heroEyebrow: $('#hero-eyebrow'), heroTitle: $('#hero-title'), heroSubtitle: $('#hero-subtitle'),
+    transcript: $('#transcript'), chatForm: $('#chat-form'), chatInput: $('#chat-input'),
+    chatSend: $('#chat-send'), chatSuggest: $('#chat-suggest'),
     panels: { plan: $('#panel-plan'), flights: $('#panel-flights'), hotels: $('#panel-hotels'), weather: $('#panel-weather') }
   };
 
@@ -43,6 +63,9 @@
   var state = {
     clientId: getClientId(),
     activeThread: null,
+    chat: false,          // true once a trip exists and follow-ups are possible
+    turns: [],            // [{user, assistant, kind: 'plan' | 'answer'}]
+    trip: null,           // {origin, destination, start_date, travel_month, ...} of the current plan
     running: false,
     controller: null,
     planText: '',
@@ -123,6 +146,10 @@
     return d.toLocaleString('en-US', { month: 'long', year: 'numeric' });
   }
 
+  function titleCase(text) {
+    return String(text || '').replace(/\w\S*/g, function (w) { return w.charAt(0).toUpperCase() + w.slice(1); });
+  }
+
   // ---------- 3D feel: tilt cards + hero parallax ----------
   function enableTilt(container) {
     if (REDUCED_MOTION || !CAN_HOVER) return;
@@ -157,7 +184,7 @@
     });
   }
 
-  // ---------- examples ----------
+  // ---------- examples + follow-up suggestions ----------
   function renderExamples() {
     var examples = [
       '5-day trip from Delhi to Goa in ' + futureMonth(2) + ', budget ₹40,000',
@@ -168,6 +195,122 @@
     el.examples.innerHTML = examples.map(function (text) {
       return '<button type="button" class="chip" data-example="' + esc(text) + '">' + esc(text) + '</button>';
     }).join('');
+  }
+
+  function renderSuggestions() {
+    var trip = state.trip || {};
+    var items = [
+      { text: 'Change the departure date to ', focus: true, label: '📅 Date badlo' },
+      { text: 'Make it cheaper', label: '💸 Thoda sasta karo' },
+      { text: 'Add 2 more days', label: '➕ 2 din aur' },
+      { text: trip.start_date ? 'What is the weather like on those dates?' : 'Which date in this month is best for flights?', label: trip.start_date ? '🌤️ Weather then?' : '✈️ Best date?' }
+    ];
+    el.chatSuggest.innerHTML = items.map(function (item) {
+      return '<button type="button" class="chip" data-suggest="' + esc(item.text) + '" data-focus="' + (item.focus ? '1' : '') + '">' + esc(item.label) + '</button>';
+    }).join('');
+  }
+
+  // ---------- chat mode ----------
+  function setHero(chatTrip) {
+    if (chatTrip && chatTrip.destination) {
+      el.heroEyebrow.textContent = 'Bag ready hai?';
+      el.heroTitle.textContent = 'Your trip to ' + titleCase(chatTrip.destination);
+      el.heroSubtitle.textContent = 'Date galat lag rahi hai? Hotel mehenga hai? Bol do, plan abhi badal denge.';
+    } else {
+      el.heroTitle.innerHTML = HERO_DEFAULT.title;
+      showHeroLine();
+    }
+  }
+
+  var heroRun = 0, heroIndex = Math.floor(Math.random() * HERO_LINES.length);
+
+  function showHeroLine() {
+    var line = HERO_LINES[heroIndex];
+    el.heroEyebrow.textContent = line[0];
+    el.heroSubtitle.textContent = line[1];
+  }
+
+  function pause(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+
+  /** Types `text` into `node` one letter at a time; stops quietly if a newer run started. */
+  function typeInto(node, text, speed, run) {
+    node.textContent = '';
+    node.classList.add('typing');
+    return new Promise(function (resolve) {
+      var i = 0;
+      (function step() {
+        if (run !== heroRun) return resolve(false);
+        node.textContent = text.slice(0, ++i);
+        if (i < text.length) return setTimeout(step, speed);
+        node.classList.remove('typing');
+        resolve(true);
+      })();
+    });
+  }
+
+  /** Home page only: type a line above and below "Where to next?", hold it, then move on to the next. */
+  async function rotateHeroLines(on) {
+    var run = ++heroRun;
+    el.heroEyebrow.classList.remove('typing');
+    el.heroSubtitle.classList.remove('typing');
+    if (!on) return;
+    if (REDUCED_MOTION) return showHeroLine();
+    while (run === heroRun) {
+      var line = HERO_LINES[heroIndex];
+      el.heroSubtitle.textContent = '';   // the old second line goes away while the new first line types
+      if (!(await typeInto(el.heroEyebrow, line[0], 32, run))) return;
+      if (!(await typeInto(el.heroSubtitle, line[1], 16, run))) return;
+      await pause(3800);
+      heroIndex = (heroIndex + 1) % HERO_LINES.length;
+    }
+  }
+
+  function setChatMode(on) {
+    state.chat = on;
+    document.body.classList.toggle('chat-mode', on);
+    el.chatForm.hidden = !on;
+    setHero(on ? state.trip : null);
+    rotateHeroLines(!on);
+    if (on) renderSuggestions();
+    updateFormsDisabled();
+  }
+
+  function updateFormsDisabled() {
+    el.submit.disabled = state.running;
+    el.chatSend.disabled = state.running;
+    el.chatInput.disabled = state.running;
+    el.submit.querySelector('.btn-label').textContent = state.running ? 'Plan ban raha hai...' : 'Plan banao';
+  }
+
+  // ---------- transcript ----------
+  function bubbleUser(text) {
+    return '<div class="bubble bubble-user">' + esc(text) + '</div>';
+  }
+
+  function bubbleAi(markdown) {
+    return '<div class="bubble bubble-ai"><span class="bubble-label">TravelMind</span><div class="prose">' + renderMarkdown(markdown) + '</div></div>';
+  }
+
+  function lastPlanIndex() {
+    for (var i = state.turns.length - 1; i >= 0; i--) if (state.turns[i].kind === 'plan') return i;
+    return -1;
+  }
+
+  /** The conversation so far: user bubbles, short answers, and earlier plans collapsed. */
+  function renderTranscript(extra) {
+    var latestPlan = lastPlanIndex();
+    var html = state.turns.map(function (turn, i) {
+      var out = bubbleUser(turn.user);
+      if (turn.kind === 'answer') {
+        out += bubbleAi(turn.assistant);
+      } else if (i !== latestPlan && turn.assistant) {
+        out += '<div class="bubble bubble-ai"><details><summary>Earlier plan (replaced by a newer one)</summary><div class="prose">' +
+          renderMarkdown(turn.assistant) + '</div></details></div>';
+      }
+      return out;
+    }).join('');
+    el.transcript.innerHTML = html + (extra || '');
+    el.transcript.hidden = !state.turns.length && !extra;
   }
 
   // ---------- chat history ----------
@@ -215,18 +358,22 @@
           return;
         }
         var data = result.data;
-        var last = (data.turns && data.turns.length) ? data.turns[data.turns.length - 1] : { user: '', assistant: '' };
+        state.turns = (data.turns || []).map(function (t) { return { user: t.user, assistant: t.assistant, kind: t.kind || 'plan' }; });
+        var planTurn = state.turns[lastPlanIndex()] || { user: '', assistant: '' };
         state.activeThread = threadId;
+        state.trip = data.trip || null;
         markActiveThread();
         showResults({
-          query: last.user,
-          answer: last.assistant,
+          query: planTurn.user,
+          answer: planTurn.assistant,
           flight_results: data.flight_results,
           hotel_results: data.hotel_results,
           weather_results: data.weather_results,
           currency_results: data.currency_results,
           route: data.route
         }, null);
+        setChatMode(true);
+        renderTranscript();
       })
       .catch(function () {
         showNotice('error', 'Could not open this trip', 'Check your connection and try again.');
@@ -237,16 +384,22 @@
   function newChat() {
     if (state.running) abortRun();
     state.activeThread = null;
+    state.turns = [];
+    state.trip = null;
     state.planText = '';
     el.prompt.value = '';
+    el.chatInput.value = '';
     updateCounter();
     clearStatus();
     el.results.hidden = true;
+    el.transcript.hidden = true;
+    el.transcript.innerHTML = '';
     Object.keys(el.panels).forEach(function (key) { el.panels[key].innerHTML = ''; });
     el.yourRequest.textContent = '';
     el.meta.textContent = '';
     selectTab('plan', false);
     clearRoute();
+    setChatMode(false);
     markActiveThread();
     setRunning(false);
     closeDrawer();
@@ -314,7 +467,7 @@
     el.status.innerHTML = '<div class="notice ' + klass + '" role="alert"><div><h2>' + esc(title) + '</h2><p>' + esc(message) + '</p>' +
       (retry ? '<button type="button" class="btn" id="retry">Edit and try again</button>' : '') + '</div></div>';
     var retryButton = $('#retry');
-    if (retryButton) retryButton.addEventListener('click', function () { el.prompt.focus(); });
+    if (retryButton) retryButton.addEventListener('click', function () { activeInput().focus(); });
   }
 
   function onNode(node) {
@@ -326,10 +479,11 @@
   }
 
   // ---------- running a request ----------
+  function activeInput() { return state.chat ? el.chatInput : el.prompt; }
+
   function setRunning(running) {
     state.running = running;
-    el.submit.disabled = running;
-    el.submit.querySelector('.btn-label').textContent = running ? 'Planning...' : 'Generate plan';
+    updateFormsDisabled();
   }
 
   function abortRun() {
@@ -380,22 +534,37 @@
     abortRun();
     var runId = ++state.runId;
     state.controller = new AbortController();
+    var followUp = state.chat && !!state.activeThread;
+    var intent = followUp ? 'pending' : 'new';
+    var answerText = '';
     state.planText = '';
-    state.activeThread = null;
-    markActiveThread();
     setRunning(true);
-    el.results.hidden = true;
-    clearRoute();
-    renderSteps();
-    setStep('understand', 'running');
+    clearStatus();
+
+    if (followUp) {
+      // keep the conversation on screen; show the user's message and a "thinking" bubble at once
+      renderTranscript(bubbleUser(message) + '<div class="bubble bubble-ai"><span class="thinking" id="thinking">Soch rahe hain</span></div>');
+      el.chatInput.value = '';
+      var thinking = $('#thinking');
+      if (thinking) thinking.scrollIntoView({ block: 'nearest', behavior: REDUCED_MOTION ? 'auto' : 'smooth' });
+    } else {
+      state.activeThread = null;
+      markActiveThread();
+      el.results.hidden = true;
+      clearRoute();
+      renderSteps();
+      setStep('understand', 'running');
+    }
 
     var final = null;
     var sawEvent = false;
+    var body = { message: message };
+    if (followUp) body.thread_id = state.activeThread;
 
     fetch('/api/travel/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Client-Id': state.clientId },
-      body: JSON.stringify({ message: message }),
+      body: JSON.stringify(body),
       signal: state.controller.signal
     }).then(function (response) {
       if (!response.ok) {
@@ -405,14 +574,29 @@
           throw error;
         });
       }
-      setStep('understand', 'done');
-      DATA_STEPS.forEach(function (id) { setStep(id, 'running'); });
+      if (!followUp) {
+        setStep('understand', 'done');
+        DATA_STEPS.forEach(function (id) { setStep(id, 'running'); });
+      }
       return readStream(response, function (event) {
         sawEvent = true;
-        if (event.type === 'route') {
+        if (event.type === 'intent') {
+          intent = event.intent;
+          if (intent === 'replan') {
+            // a change to the trip: show the progress path and rebuild the plan
+            el.results.hidden = true;
+            renderSteps();
+            setStep('understand', 'done');
+            DATA_STEPS.forEach(function (id) { setStep(id, 'running'); });
+          }
+        } else if (event.type === 'route') {
           showRoute(event.route);
         } else if (event.type === 'node') {
           onNode(event.node);
+        } else if (event.type === 'token' && event.node === 'answer_agent') {
+          answerText += event.content;
+          renderTranscript('<div class="bubble bubble-ai"><span class="bubble-label">TravelMind</span><div class="prose typing">' +
+            renderMarkdown(answerText) + '</div></div>');
         } else if (event.type === 'token' && event.node === 'final_agent') {
           if (state.steps.plan !== 'running') setStep('plan', 'running');
           state.planText += event.content;
@@ -428,27 +612,41 @@
       });
     }).then(function () {
       if (!final) throw new Error(sawEvent
-        ? 'The connection closed before the plan was finished. Please try again.'
+        ? 'The connection closed before the answer was finished. Please try again.'
         : 'No response from the server. Please try again.');
-      setStep('plan', 'done');
       state.activeThread = final.thread_id;
-      showResults({
-        query: message,
-        answer: final.answer,
-        flight_results: final.flight_results,
-        hotel_results: final.hotel_results,
-        weather_results: final.weather_results,
-        currency_results: final.currency_results,
-        route: final.route
-      }, (Date.now() - state.startedAt) / 1000);
-      clearStatus();
-      if (runId === state.runId) setRunning(false);  // ready for the next request right away
+      if (final.trip) state.trip = final.trip;
+
+      if (final.intent === 'answer') {
+        state.turns.push({ user: message, assistant: final.answer, kind: 'answer' });
+        renderTranscript();
+      } else {
+        setStep('plan', 'done');
+        state.turns.push({ user: message, assistant: final.answer, kind: 'plan' });
+        showResults({
+          query: message,
+          answer: final.answer,
+          flight_results: final.flight_results,
+          hotel_results: final.hotel_results,
+          weather_results: final.weather_results,
+          currency_results: final.currency_results,
+          route: final.route
+        }, (Date.now() - state.startedAt) / 1000);
+        clearStatus();
+        setChatMode(true);
+        renderTranscript();
+        if (followUp) el.results.scrollIntoView({ block: 'start', behavior: REDUCED_MOTION ? 'auto' : 'smooth' });
+      }
+      if (runId === state.runId) setRunning(false);  // ready for the next message right away
+      var last = el.transcript.lastElementChild;
+      if (last && final.intent === 'answer') last.scrollIntoView({ block: 'nearest', behavior: REDUCED_MOTION ? 'auto' : 'smooth' });
       return loadHistory();
     }).catch(function (error) {
       if (error.name === 'AbortError') return;
-      el.results.hidden = true;
+      if (followUp) { renderTranscript(); el.chatInput.value = message; }   // keep what they typed, drop the half message
+      else el.results.hidden = true;
       if (error.status === 400) {
-        showNotice('reject', "I can't plan this request", error.message, true);
+        showNotice('reject', "I can't do that", error.message, true);
       } else if (error.status === 503) {
         showNotice('error', 'Planner temporarily unavailable', error.message, true);
       } else {
@@ -460,10 +658,39 @@
   }
 
   // ---------- rendering results ----------
+  /** "Indira Gandhi International Airport (DEL)" -> {name, code}. */
+  function splitPlace(text) {
+    var m = /^(.*)\s\(([A-Z]{3})\)$/.exec(String(text || ''));
+    return m ? { name: m[1], code: m[2] } : { name: '', code: String(text || '-') };
+  }
+
+  /** One flight of the trip (outbound or return) as a boarding pass. */
+  function legCard(leg) {
+    var day = P.splitDate(leg.date);
+    var from = splitPlace(leg.from);
+    var to = splitPlace(leg.to);
+    var stops = leg.stops === 0 ? 'Non-stop' : (leg.stops > 0 ? leg.stops + (leg.stops === 1 ? ' stop' : ' stops') : '');
+    var when = day.weekday + ' ' + day.day + ' ' + day.month + (leg.departs && leg.departs !== 'unknown' ? ', ' + leg.departs : '');
+    var duration = P.formatMinutes(leg.duration);
+    return '<article class="pass tilt"><div class="pass-main">' +
+      '<div class="pass-top"><span class="pass-airline">✈ ' + esc(leg.airline) + '</span>' +
+      '<span class="badge' + (leg.label === 'Outbound' ? ' badge-ok' : '') + '">' + esc(leg.label) + '</span>' +
+      '<span class="pass-flight">' + esc(leg.flight) + '</span></div>' +
+      '<div class="pass-route"><div class="pass-end left"><div class="pass-code">' + esc(from.code) + '</div><div class="pass-city">' +
+      esc(from.name) + '</div><div class="pass-time">' + esc(when) + '</div></div>' +
+      '<div class="pass-path"><span aria-hidden="true">✈</span></div>' +
+      '<div class="pass-end right"><div class="pass-code">' + esc(to.code) + '</div><div class="pass-city">' + esc(to.name) +
+      '</div><div class="pass-time">' + (duration ? 'Flight time ' + esc(duration) : '') + '</div></div></div>' +
+      '<div class="pass-meta">' + esc(stops) + (leg.stops > 0 ? " (the fare data does not say where it stops)" : '') + '</div></div>' +
+      '<div class="pass-stub"><div><div class="stub-label">Fare from</div><div class="stub-value">' + esc(P.formatRupees(leg.fare)) +
+      '</div></div><div class="barcode" aria-hidden="true"></div></div></article>';
+  }
+
   function flightCard(flight, index) {
     if (flight.note) {
       return '<div class="note prose">' + renderMarkdown(flight.note) + '</div>';
     }
+    if (flight.leg) return legCard(flight.leg);
     var ok = flight.status === 'active' || flight.status === 'landed';
     var badge = flight.status ? '<span class="badge' + (ok ? ' badge-ok' : '') + '">' + esc(flight.status) + '</span>' : '';
     function end(info, side) {
@@ -486,6 +713,20 @@
     return '<div class="cards">' + entries.map(function (entry, i) { return flightCard(P.parseFlight(entry), i); }).join('') + '</div>';
   }
 
+  /** Buttons on a hotel card: where it is (map) and, when it has one, its website. */
+  function hotelActions(hotel) {
+    var links = '';
+    if (hotel.location) {
+      var query = encodeURIComponent(hotel.location.lat + ',' + hotel.location.lon);
+      links += '<a class="btn btn-small" href="https://www.google.com/maps/search/?api=1&query=' + query +
+        '" target="_blank" rel="noopener noreferrer">📍 View on map</a>';
+    }
+    if (hotel.website) {
+      links += '<a class="btn btn-small btn-site" href="' + esc(hotel.website) + '" target="_blank" rel="noopener noreferrer">🌐 Website</a>';
+    }
+    return links ? '<div class="hotel-actions">' + links + '</div>' : '';
+  }
+
   function renderHotels(value) {
     var entries = P.splitEntries(value);
     if (!entries.length) return '<p class="empty">No hotel information for this trip.</p>';
@@ -496,7 +737,7 @@
         '</span><span aria-hidden="true">🏨</span></div><div class="hotel-body"><div class="hotel-name">' + esc(hotel.name) + '</div>' +
         (hotel.address ? '<p class="address">' + esc(hotel.address) + '</p>' : '') +
         (hotel.tags.length ? '<div class="tags">' + hotel.tags.map(function (t) { return '<span class="tag">' + esc(t) + '</span>'; }).join('') + '</div>' : '') +
-        '</div></article>';
+        hotelActions(hotel) + '</div></article>';
     }).join('') + '</div>';
   }
 
@@ -541,7 +782,11 @@
     el.panels.hotels.innerHTML = renderHotels(data.hotel_results);
     el.panels.weather.innerHTML = renderWeatherAndCurrency(data.weather_results, data.currency_results);
     ['flights', 'hotels', 'weather'].forEach(function (name) { enableTilt(el.panels[name]); });
-    if (data.route) showRoute(data.route);
+    if (data.route) {
+      showRoute(data.route);
+      // remember where the trip goes so the chat header can name it
+      state.trip = Object.assign({}, state.trip || {}, { destination: data.route.destination && data.route.destination.name });
+    }
     selectTab('plan', false);
     markActiveThread();
   }
@@ -572,22 +817,28 @@
     }
   }
 
-  // ---------- composer ----------
+  // ---------- composers (first message + chat follow-ups) ----------
   function updateCounter() {
     el.counter.textContent = el.prompt.value.length + ' / 1000';
   }
 
-  function onSubmit(event) {
-    event.preventDefault();
+  function submitMessage(message, input) {
     if (state.running) return;
-    var message = el.prompt.value.trim();
+    message = message.trim();
     if (!message) {
-      showNotice('reject', 'Tell me about your trip', 'Describe where you want to go, for example: 5-day trip from Delhi to Goa in ' + futureMonth(2) + '.', false);
-      el.prompt.focus();
+      showNotice('reject', 'Tell me about your trip', state.chat
+        ? 'Kya badalna hai? Likho, jaise: 25 January se 6 din ka karo.'
+        : 'Describe where you want to go, for example: 5-day trip from Delhi to Goa in ' + futureMonth(2) + '.', false);
+      input.focus();
       return;
     }
     closeDrawer();
     startRun(message);
+  }
+
+  function growChatInput() {
+    el.chatInput.style.height = 'auto';
+    el.chatInput.style.height = Math.min(el.chatInput.scrollHeight, 140) + 'px';
   }
 
   function copyPlan() {
@@ -604,12 +855,20 @@
   }
 
   // ---------- wiring ----------
-  el.form.addEventListener('submit', onSubmit);
+  el.form.addEventListener('submit', function (event) { event.preventDefault(); submitMessage(el.prompt.value, el.prompt); });
+  el.chatForm.addEventListener('submit', function (event) { event.preventDefault(); submitMessage(el.chatInput.value, el.chatInput); });
   el.prompt.addEventListener('input', updateCounter);
   el.prompt.addEventListener('keydown', function (event) {
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
       el.form.requestSubmit();
+    }
+  });
+  el.chatInput.addEventListener('input', growChatInput);
+  el.chatInput.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter' && !event.shiftKey) {   // Enter sends, Shift+Enter adds a line
+      event.preventDefault();
+      el.chatForm.requestSubmit();
     }
   });
   el.examples.addEventListener('click', function (event) {
@@ -618,6 +877,17 @@
     el.prompt.value = chip.dataset.example;
     updateCounter();
     el.prompt.focus();
+  });
+  el.chatSuggest.addEventListener('click', function (event) {
+    var chip = event.target.closest('.chip');
+    if (!chip) return;
+    if (chip.dataset.focus) {
+      el.chatInput.value = chip.dataset.suggest;   // the user finishes the sentence
+      growChatInput();
+      el.chatInput.focus();
+    } else {
+      submitMessage(chip.dataset.suggest, el.chatInput);
+    }
   });
   el.history.addEventListener('click', function (event) {
     var item = event.target.closest('.history-item');
@@ -636,11 +906,13 @@
 
   // ---------- start ----------
   renderExamples();
+  rotateHeroLines(true);
   updateCounter();
   loadHistory();
 
   // Exposed for automated UI tests.
   window.TravelMindApp = { renderMarkdown: renderMarkdown, flightCard: flightCard, renderFlights: renderFlights,
     renderHotels: renderHotels, renderWeatherAndCurrency: renderWeatherAndCurrency, newChat: newChat,
-    showResults: showResults, selectTab: selectTab, state: state, globe: globe };
+    showResults: showResults, selectTab: selectTab, state: state, globe: globe, setChatMode: setChatMode,
+    renderTranscript: renderTranscript };
 })();

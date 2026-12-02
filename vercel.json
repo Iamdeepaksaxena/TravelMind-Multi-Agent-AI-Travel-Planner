@@ -3,7 +3,7 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 60,
-      "excludeFiles": "{assets/**,tests/**,public/**,custom_jenkins/**,logs/**,eval_*.json,evaluate.py,check_apis.py}"
+      "excludeFiles": "{assets/**,tests/**,public/**,custom_jenkins/**,logs/**,scripts/**,eval_*.json}"
     }
   },
   "rewrites": [

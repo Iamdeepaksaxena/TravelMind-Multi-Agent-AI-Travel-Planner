@@ -1,6 +1,7 @@
 """Live flight search (AviationStack) with natural-language route parsing."""
 import os
 import re
+import time
 from datetime import date, timedelta
 
 import airportsdata
@@ -8,8 +9,8 @@ import pycountry
 import requests
 from dotenv import load_dotenv
 
-from common.logger import get_logger
 from common.custom_exceptions import CustomException
+from common.logger import get_logger
 
 # Initialize logger
 logger = get_logger(__name__)
@@ -833,6 +834,55 @@ def search_flights(query: str, limit: int = 10):
     return [format_flight(flight) for flight in flight_data[:limit]]
 
 
+_SCHEDULE_CACHE: dict[tuple, tuple[float, list[dict]]] = {}
+SCHEDULE_TTL_SECONDS = 3 * 3600
+
+
+def _clock(timestamp: str | None) -> str:
+    """"2026-12-02T21:30:00+00:00" -> "21:30" (airport-local time as the API gives it)."""
+    text = str(timestamp or "")
+    return text[11:16] if len(text) >= 16 else ""
+
+
+def route_schedule(dep_iata: str, arr_iata: str) -> list[dict]:
+    """Flights seen on a route in today's live data: one per flight number, earliest first.
+
+    Each item: {airline, number, departs, arrives} (clock times). Codeshares are skipped, because
+    "AF3789" is really an IndiGo flight sold under another airline's name. [] if none or unavailable.
+    Schedules repeat, so this shows what usually flies; it is not confirmation for a particular date.
+    """
+    key = (dep_iata, arr_iata)
+    cached = _SCHEDULE_CACHE.get(key)
+    if cached and time.time() - cached[0] < SCHEDULE_TTL_SECONDS:
+        return cached[1]
+    if not API_KEY:
+        return []
+    try:
+        data = requests.get(
+            BASE_URL, params={"access_key": API_KEY, "dep_iata": dep_iata, "arr_iata": arr_iata, "limit": 100}, timeout=30
+        ).json()
+    except (requests.exceptions.RequestException, ValueError):
+        logger.exception("Route schedule request failed.")
+        return []
+    if data.get("error"):
+        return []
+
+    flights: dict[str, dict] = {}
+    for row in data.get("data") or []:
+        flight = row.get("flight") or {}
+        number = flight.get("iata")
+        if not number or flight.get("codeshared"):
+            continue
+        flights.setdefault(number, {
+            "airline": (row.get("airline") or {}).get("name") or "Unknown airline", "number": number,
+            "departs": _clock((row.get("departure") or {}).get("scheduled")),
+            "arrives": _clock((row.get("arrival") or {}).get("scheduled")),
+        })
+    result = sorted(flights.values(), key=lambda f: f["departs"])
+    _SCHEDULE_CACHE[key] = (time.time(), result)
+    return result
+
+
 def flight_search_links(dep_iata: str, arr_iata: str, travel_date: str) -> list[str]:
     """Return live-search links (Google Flights, Skyscanner) for one route and date.
 
@@ -848,6 +898,7 @@ def flight_search_links(dep_iata: str, arr_iata: str, travel_date: str) -> list[
 
 
 NO_FLIGHTS_PREFIX = "No live flight data available"  # every "no flights" message starts with this
+NOTE_PREFIX = "NOTE:"  # an informational entry in the flights list (shown as a note, not as a flight card)
 LIVE_WINDOW_DAYS = 1  # the live-flight API only covers flights from today to about tomorrow
 
 
@@ -858,6 +909,22 @@ def flight_month_links(dep_iata: str, arr_iata: str, month_text: str) -> list[st
         f"- Google Flights (compare prices across the month): https://www.google.com/travel/flights?q={query}",
         f"- Skyscanner (choose 'Whole month' / cheapest dates): https://www.skyscanner.co.in/transport/flights/{dep_iata.lower()}/{arr_iata.lower()}/",
     ]
+
+
+def links_block(origin: str, destination: str, start_date: str | None, travel_month: str | None) -> str:
+    """Just the "search real fares" links paragraph for a date or a month ("" if the route is unknown)."""
+    dep_iata, arr_iata = parse_route(f"flights from {origin} to {destination}")
+    if not (dep_iata and arr_iata):
+        return ""
+    if start_date:
+        return f"Search live flights for {dep_iata} -> {arr_iata} on {start_date}:\n" + "\n".join(
+            flight_search_links(dep_iata, arr_iata, start_date)
+        )
+    if travel_month:
+        year, month = (int(part) for part in travel_month.split("-"))
+        label = date(year, month, 1).strftime("%B %Y")
+        return f"Compare {dep_iata} -> {arr_iata} across {label}:\n" + "\n".join(flight_month_links(dep_iata, arr_iata, label))
+    return ""
 
 
 def future_flight_note(

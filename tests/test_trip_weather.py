@@ -84,6 +84,9 @@ def which(monkeypatch):
     chosen = []
     monkeypatch.setattr(weather_tool, "get_weather", lambda city: chosen.append("current") or "CURRENT")
     monkeypatch.setattr(
+        weather_tool, "get_trip_forecast", lambda city, start, days=None: chosen.append(f"forecast {start}") or "FORECAST"
+    )
+    monkeypatch.setattr(
         weather_tool, "get_typical_weather",
         lambda city, year, month, today=None: chosen.append(f"typical {year}-{month:02d}") or "TYPICAL",
     )
@@ -94,8 +97,8 @@ def which(monkeypatch):
     "start, month, expected",
     [
         (None, None, "current"),                  # no date at all -> nothing better to show
-        ("2026-12-02", None, "current"),          # tomorrow
-        ("2026-12-03", None, "current"),          # still inside the 2-day window
+        ("2026-12-02", None, "forecast 2026-12-02"),  # tomorrow: a real forecast for that day
+        ("2026-12-03", None, "forecast 2026-12-03"),  # still inside the 2-day window
         ("2026-12-04", None, "typical 2026-12"),  # beyond the window
         ("2027-01-15", None, "typical 2027-01"),
         (None, "2027-01", "typical 2027-01"),     # month only: typical for that month
@@ -107,3 +110,60 @@ def which(monkeypatch):
 def test_weather_choice(start, month, expected, which):
     weather_tool.get_weather_for_trip("new york", start, month, TODAY)
     assert which == [expected]
+
+
+FORECAST = {"forecast": {"forecastday": [
+    {"date": f"2026-12-0{d}", "day": {"mintemp_c": 18.2, "maxtemp_c": 29.6, "condition": {"text": "Sunny"}, "daily_chance_of_rain": 10 * d}}
+    for d in (1, 2, 3)
+]}}
+
+
+class _Reply:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def json(self):
+        return self.payload
+
+
+@pytest.fixture
+def forecast_api(monkeypatch):
+    monkeypatch.setattr(weather_tool, "API_KEY", "test-key")
+    monkeypatch.setattr(weather_tool, "_resolve_location", lambda city: "15.3,74.0")
+    monkeypatch.setattr(weather_tool.requests, "get", lambda *a, **k: _Reply(FORECAST))
+
+
+def test_forecast_covers_only_the_trip_days(forecast_api):
+    text = weather_tool.get_trip_forecast("goa", "2026-12-02", 2)
+    assert text.startswith("Weather Forecast for your trip dates")
+    assert "Place: Goa" in text
+    assert "Wed 2 Dec 2026: 18 to 30 °C, Sunny, rain chance 20%" in text
+    assert "Thu 3 Dec 2026" in text and "Tue 1 Dec 2026" not in text and "Later days" not in text
+
+
+def test_a_trip_longer_than_the_forecast_says_the_rest_is_unknown(forecast_api):
+    text = weather_tool.get_trip_forecast("goa", "2026-12-02", 6)
+    assert "Thu 3 Dec 2026" in text
+    assert "Later days: no forecast exists this far ahead (after 3 Dec)" in text
+
+
+def test_dates_outside_the_forecast_are_an_error(forecast_api):
+    with pytest.raises(CustomException, match="No forecast"):
+        weather_tool.get_trip_forecast("goa", "2026-12-20", 3)
+
+
+def test_forecast_api_errors_are_reported(monkeypatch):
+    monkeypatch.setattr(weather_tool, "API_KEY", "test-key")
+    monkeypatch.setattr(weather_tool, "_resolve_location", lambda city: city)
+    monkeypatch.setattr(weather_tool.requests, "get", lambda *a, **k: _Reply({"error": {"message": "quota"}}))
+    with pytest.raises(CustomException, match="quota"):
+        weather_tool.get_trip_forecast("goa", "2026-12-02")
+
+
+def test_a_failing_forecast_falls_back_to_the_current_weather(monkeypatch):
+    def broken(*args, **kwargs):
+        raise CustomException("down")
+
+    monkeypatch.setattr(weather_tool, "get_trip_forecast", broken)
+    monkeypatch.setattr(weather_tool, "get_weather", lambda city: "CURRENT")
+    assert weather_tool.get_weather_for_trip("goa", "2026-12-02", None, TODAY) == "CURRENT"

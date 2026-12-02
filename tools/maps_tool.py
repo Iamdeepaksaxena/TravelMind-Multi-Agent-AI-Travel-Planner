@@ -62,13 +62,37 @@ def _fetch_places(category: str, area_filter: str, limit: int) -> list[dict]:
         raise CustomException("Geoapify request failed.", e)
 
 
+FETCH_FACTOR = 4  # ask for this many times `limit`, then keep the best-documented places
+
+
+def _website(prop: dict) -> str | None:
+    """The place's website as a full http(s) URL, or None."""
+    url = str(prop.get("website") or (prop.get("contact") or {}).get("website") or "").strip()
+    if not url:
+        return None
+    return url if url.lower().startswith(("http://", "https://")) else "https://" + url.lstrip("/")
+
+
+def _completeness(place: dict) -> tuple[int, int]:
+    """Sort key: places with a name first, then places with a website (the sort is stable)."""
+    prop = place.get("properties", {})
+    return (0 if prop.get("name") else 1, 0 if _website(prop) else 1)
+
+
 def _format_place(index: int, place: dict) -> str:
-    """Render one Geoapify feature as the text block the UI parses."""
+    """Render one Geoapify feature as the text block the UI parses.
+
+    Lines: name, Address, Location (lat,lon, for a map link), Website (only if the place has one), Categories.
+    """
     prop = place.get("properties", {})
     name = prop.get("name") or prop.get("address_line1") or "Unknown"
-    address = prop.get("formatted", "Unknown")
-    categories = ", ".join(prop.get("categories", []))
-    return f"{index}. {name}\n\nAddress: {address}\n\nCategories: {categories}"
+    lines = [f"{index}. {name}", f"Address: {prop.get('formatted', 'Unknown')}"]
+    if prop.get("lat") is not None and prop.get("lon") is not None:
+        lines.append(f"Location: {float(prop['lat']):.6f},{float(prop['lon']):.6f}")
+    if website := _website(prop):
+        lines.append(f"Website: {website}")
+    lines.append(f"Categories: {', '.join(prop.get('categories', []))}")
+    return "\n\n".join(lines)
 
 
 def search_places(category: str, city: str = DEFAULT_CITY, limit: int = 5) -> list[str]:
@@ -87,10 +111,12 @@ def search_places(category: str, city: str = DEFAULT_CITY, limit: int = 5) -> li
     if location is None:
         return []
 
-    places = _fetch_places(category, f"place:{location['place_id']}", limit)
+    wanted = limit * FETCH_FACTOR
+    places = _fetch_places(category, f"place:{location['place_id']}", wanted)
     if not places:
-        places = _fetch_places(category, f"circle:{location['lon']},{location['lat']},{NEARBY_RADIUS_M}", limit)
+        places = _fetch_places(category, f"circle:{location['lon']},{location['lat']},{NEARBY_RADIUS_M}", wanted)
 
     if not places:
         logger.warning(f"No places found in {city}")
+    places = sorted(places, key=_completeness)[:limit]
     return [_format_place(i, place) for i, place in enumerate(places, 1)]

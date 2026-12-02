@@ -1,0 +1,14 @@
+.env
+.git
+venv
+.ci-venv
+.ruff_cache
+__pycache__
+*.pyc
+logs
+assets
+tests
+custom_jenkins
+eval_*.json
+eval_queries_*.txt
+MULTI_AI_AGENT.egg-info
